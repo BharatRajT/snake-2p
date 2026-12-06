@@ -4,12 +4,16 @@
 
 **Blocked by:** 01 (Project skeleton & headless smoke run).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The Snake starts at length 3 and moves one cell per tick at a constant ~8 cells/sec.
-- [ ] W/A/S/D steer the Snake; 180° reversal inputs are ignored.
-- [ ] Exactly one Fruit is present at all times on a random empty cell; eating it grows the Snake by 1 and the Fruit respawns immediately elsewhere.
-- [ ] A Head touching a Wall ends the run; a keypress starts a fresh run.
-- [ ] A Head passing through the Snake's own Body never ends the run.
-- [ ] Rendering is flat and minimal for now (shapes/colors refined by ticket 08).
-- [ ] Headless launch check passes.
+- [x] The Snake starts at length 3 and moves one cell per tick at a constant ~8 cells/sec.
+- [x] W/A/S/D steer the Snake; 180° reversal inputs are ignored.
+- [x] Exactly one Fruit is present at all times on a random empty cell; eating it grows the Snake by 1 and the Fruit respawns immediately elsewhere.
+- [x] A Head touching a Wall ends the run; a keypress starts a fresh run.
+- [x] A Head passing through the Snake's own Body never ends the run.
+- [x] Rendering is flat and minimal for now (shapes/colors refined by ticket 08).
+- [x] Headless launch check passes.
+
+---
+
+**Resolved:** merged to `integration` as fast-forward (`825032b`) on 2026-12-06; 3-phase headless smoke check (steering / wall death / restart) exit 0 in the main checkout. Notes: a ~0.5s restart grace period prevents held-key instant restarts; Fruit type visuals are deferred to ticket 08 as presentation polish; logic layer already shaped per-player (`steer(player, direction)`) for ticket 03.
