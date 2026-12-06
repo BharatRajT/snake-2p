@@ -1,8 +1,19 @@
-"""Rendering: draws the current Match state onto the window surface."""
+"""Rendering: draws the current screen onto the window surface.
+
+Every screen of the flow (spec: Screens & flow) is rendered here, flat and
+code-drawn on a dark background: the Menu, the name-entry screen, the Match
+(with its result overlay), and the pause overlay. Player Names live in the
+presentation layer (App) and are passed in for the result overlay; the HUD
+keeps its P1/P2 labels until ticket 08 adds names there. Shapes, colors,
+particles and the disintegration are refined by ticket 08; Grass Patches and
+the Power-up arrive with tickets 05 and 06.
+"""
+
+from collections.abc import Sequence
 
 import pygame
 
-from snake2p.config import CELL_SIZE, WINDOW_HEIGHT
+from snake2p.config import CELL_SIZE, WINDOW_HEIGHT, WINDOW_WIDTH
 from snake2p.logic.arena import Cell
 from snake2p.logic.match import Match, MatchStatus
 from snake2p.logic.snake import Snake
@@ -20,31 +31,35 @@ FRUIT_COLOR = (235, 82, 82)
 HUD_TEXT_COLOR = (188, 196, 210)
 OVERLAY_DIM_COLOR = (8, 10, 14, 150)
 OVERLAY_TEXT_COLOR = (236, 240, 248)
+# Unselected Menu/pause options recede; the selected one stays bright.
+DIM_TEXT_COLOR = (112, 120, 136)
 
-_RESULT_TITLES: dict[MatchStatus, str] = {
-    MatchStatus.PLAYER_1_WINS: "PLAYER 1 WINS!",
-    MatchStatus.PLAYER_2_WINS: "PLAYER 2 WINS!",
-    MatchStatus.TIE: "TIE!",
-}
+#: The Menu's two options (spec: Screens & flow).
+MENU_OPTIONS: tuple[str, str] = ("Start", "Quit")
+#: The pause overlay's two options (spec: Pause).
+PAUSE_OPTIONS: tuple[str, str] = ("Resume", "Quit to menu")
 
 
 class Renderer:
     """Flat, code-drawn rendering of the Match (spec: Presentation).
 
-    Ticket-03 scope: the two dueling Snakes (Player 1 lime green, Player 2
-    cyan) as flat squares with brighter Heads, the Fruit as a flat circle,
-    the HUD strip showing both lengths, and a result overlay for a finished
-    Match (winner or TIE, with final lengths). Shapes, colors, particles and
-    the disintegration are refined by ticket 08; Grass Patches and the
-    Power-up arrive with tickets 05 and 06.
+    Draws the two dueling Snakes (Player 1 lime green, Player 2 cyan) as flat
+    squares with brighter Heads, the Fruit as a flat circle, the HUD strip
+    showing both lengths, a result overlay for a finished Match (the winning
+    Player Name — or TIE! — with final lengths), and the Menu, name-entry
+    and pause screens.
     """
 
     def __init__(self, surface: pygame.Surface) -> None:
         self._surface = surface
+        self._title_font = pygame.font.Font(None, 64)
         self._hud_font = pygame.font.Font(None, 30)
         self._overlay_font = pygame.font.Font(None, 46)
+        self._field_font = pygame.font.Font(None, 36)
 
-    def draw(self, match: Match) -> None:
+    # -- Match ---------------------------------------------------------------
+
+    def draw(self, match: Match, player_names: Sequence[str]) -> None:
         surface = self._surface
         surface.fill(WINDOW_BACKGROUND)
 
@@ -73,7 +88,7 @@ class Renderer:
             self._draw_snake(snake, index, origin_x, origin_y)
         self._draw_hud(match, origin_x, arena_height)
         if match.status is not MatchStatus.RUNNING:
-            self._draw_result(match, arena)
+            self._draw_result(match, arena, player_names)
 
     def _draw_snake(self, snake: Snake, index: int, origin_x: int, origin_y: int) -> None:
         colors = SNAKE_COLORS[index]
@@ -104,19 +119,21 @@ class Renderer:
             text, (origin_x + 8, arena_height + (hud_height - text.get_height()) // 2)
         )
 
-    def _draw_result(self, match: Match, arena: pygame.Rect) -> None:
+    def _draw_result(
+        self, match: Match, arena: pygame.Rect, player_names: Sequence[str]
+    ) -> None:
         dim = pygame.Surface((arena.width, arena.height), pygame.SRCALPHA)
         dim.fill(OVERLAY_DIM_COLOR)
         self._surface.blit(dim, arena.topleft)
 
         title = self._overlay_font.render(
-            _RESULT_TITLES[match.status], True, OVERLAY_TEXT_COLOR
+            _result_title(match.status, player_names), True, OVERLAY_TEXT_COLOR
         )
         lengths = self._hud_font.render(
-            self._lengths_text(match), True, OVERLAY_TEXT_COLOR
+            _named_lengths_text(match, player_names), True, OVERLAY_TEXT_COLOR
         )
         hint = self._hud_font.render(
-            "Press any key to play again", True, OVERLAY_TEXT_COLOR
+            "Press any key to return to the menu", True, OVERLAY_TEXT_COLOR
         )
         self._surface.blit(
             title,
@@ -146,3 +163,111 @@ class Renderer:
             CELL_SIZE - 2,
             CELL_SIZE - 2,
         )
+
+    # -- Menu ------------------------------------------------------------------
+
+    def draw_menu(self, selected: int) -> None:
+        """The Menu: title, Start / Quit options, keyboard hint."""
+        surface = self._surface
+        surface.fill(WINDOW_BACKGROUND)
+        title = self._title_font.render("SNAKE 2P", True, OVERLAY_TEXT_COLOR)
+        surface.blit(title, (WINDOW_WIDTH // 2 - title.get_width() // 2, 170))
+        self._draw_options(MENU_OPTIONS, selected, top_y=330)
+        hint = self._hud_font.render(
+            "Up/Down: move    Enter: select", True, HUD_TEXT_COLOR
+        )
+        surface.blit(hint, (WINDOW_WIDTH // 2 - hint.get_width() // 2, 560))
+
+    # -- Name entry --------------------------------------------------------------
+
+    def draw_name_entry(self, names: Sequence[str], active_field: int) -> None:
+        """The name-entry screen: two editable Player Name fields.
+
+        The active field is outlined in its Player's Snake color with a caret
+        behind the text; each field is labelled with its seat.
+        """
+        surface = self._surface
+        surface.fill(WINDOW_BACKGROUND)
+        title = self._overlay_font.render("PLAYER NAMES", True, OVERLAY_TEXT_COLOR)
+        surface.blit(title, (WINDOW_WIDTH // 2 - title.get_width() // 2, 130))
+        for index, name in enumerate(names):
+            color = SNAKE_COLORS[index]["body"]
+            label = self._hud_font.render(f"Player {index + 1}", True, color)
+            box = pygame.Rect(0, 0, 480, 58)
+            box.centerx = WINDOW_WIDTH // 2
+            box.centery = 300 + index * 120
+            surface.blit(label, (box.left, box.top - label.get_height() - 8))
+            pygame.draw.rect(surface, ARENA_BACKGROUND, box)
+            active = index == active_field
+            pygame.draw.rect(
+                surface, color if active else GRID_LINE, box, width=3 if active else 2
+            )
+            text = self._field_font.render(name, True, OVERLAY_TEXT_COLOR)
+            surface.blit(
+                text, (box.left + 18, box.centery - text.get_height() // 2)
+            )
+            if active:
+                caret = self._field_font.render("|", True, color)
+                surface.blit(
+                    caret,
+                    (
+                        box.left + 18 + text.get_width() + 3,
+                        box.centery - caret.get_height() // 2,
+                    ),
+                )
+        for line, y in (
+            ("Type to edit    Backspace to delete    Esc to go back", 520),
+            ("Tab or Up/Down to switch field    Enter to start the Match", 560),
+        ):
+            hint = self._hud_font.render(line, True, HUD_TEXT_COLOR)
+            surface.blit(hint, (WINDOW_WIDTH // 2 - hint.get_width() // 2, y))
+
+    # -- Pause ---------------------------------------------------------------------
+
+    def draw_pause(self, selected: int) -> None:
+        """The pause overlay: dims the window, offers Resume / Quit to menu."""
+        dim = pygame.Surface(self._surface.get_size(), pygame.SRCALPHA)
+        dim.fill(OVERLAY_DIM_COLOR)
+        self._surface.blit(dim, (0, 0))
+        title = self._overlay_font.render("PAUSED", True, OVERLAY_TEXT_COLOR)
+        self._surface.blit(
+            title, (WINDOW_WIDTH // 2 - title.get_width() // 2, 220)
+        )
+        self._draw_options(PAUSE_OPTIONS, selected, top_y=330)
+        hint = self._hud_font.render(
+            "Up/Down: move    Enter: select    Esc: resume", True, HUD_TEXT_COLOR
+        )
+        self._surface.blit(hint, (WINDOW_WIDTH // 2 - hint.get_width() // 2, 560))
+
+    # -- Shared --------------------------------------------------------------------
+
+    def _draw_options(
+        self, options: Sequence[str], selected: int, top_y: int
+    ) -> None:
+        """A vertical option list; the selected option is bright with a caret."""
+        for index, option in enumerate(options):
+            y = top_y + index * 70
+            color = OVERLAY_TEXT_COLOR if index == selected else DIM_TEXT_COLOR
+            rendered = self._overlay_font.render(option, True, color)
+            x = WINDOW_WIDTH // 2 - rendered.get_width() // 2
+            self._surface.blit(rendered, (x, y))
+            if index == selected:
+                caret = self._overlay_font.render(">", True, SNAKE_COLORS[0]["head"])
+                self._surface.blit(caret, (x - caret.get_width() - 14, y))
+
+
+def _result_title(status: MatchStatus, player_names: Sequence[str]) -> str:
+    """The result overlay's title: the winning Player Name, or TIE!."""
+    if status is MatchStatus.PLAYER_1_WINS:
+        return f"{player_names[0]} WINS!"
+    if status is MatchStatus.PLAYER_2_WINS:
+        return f"{player_names[1]} WINS!"
+    return "TIE!"
+
+
+def _named_lengths_text(match: Match, player_names: Sequence[str]) -> str:
+    """Final lengths on the result overlay, labelled by Player Name."""
+    return "    ".join(
+        f"{player_names[index]} length: {snake.length}"
+        for index, snake in enumerate(match.snakes)
+    )

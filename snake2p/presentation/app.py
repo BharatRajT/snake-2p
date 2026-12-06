@@ -60,6 +60,10 @@ class App:
         self._smoke = smoke
         self._match = Match.new()
         self._match_over_age = 0
+        # Player Names are presentation-only (ticket 04); the logic layer
+        # never sees them. The name-entry screen and result overlay use
+        # these defaults until the flow lands.
+        self._player_names = ["Player 1", "Player 2"]
 
     def run(self) -> int:
         pygame.init()
@@ -119,7 +123,7 @@ class App:
             else:
                 self._match_over_age = 0
 
-            renderer.draw(self._match)
+            renderer.draw(self._match, self._player_names)
             pygame.display.flip()
 
     def _run_smoke(self, renderer: Renderer, clock: pygame.time.Clock) -> None:
@@ -141,7 +145,7 @@ class App:
                 1, SMOKE_STEER_CYCLE_P2[step % len(SMOKE_STEER_CYCLE_P2)]
             )
             self._match.tick()
-            renderer.draw(self._match)
+            renderer.draw(self._match, self._player_names)
             pygame.display.flip()
             clock.tick(FRAMES_PER_SECOND)
         assert self._match.status is MatchStatus.RUNNING
@@ -162,7 +166,7 @@ class App:
                 1, SMOKE_STEER_CYCLE_P2[step % len(SMOKE_STEER_CYCLE_P2)]
             )
             self._match.tick()
-            renderer.draw(self._match)
+            renderer.draw(self._match, self._player_names)
             pygame.display.flip()
             clock.tick(FRAMES_PER_SECOND)
         assert self._match.status is MatchStatus.PLAYER_2_WINS
@@ -183,7 +187,7 @@ class App:
         assert all(snake.length == START_LENGTH for snake in self._match.snakes)
         for _ in range(SMOKE_TICKS):
             self._match.tick()
-            renderer.draw(self._match)
+            renderer.draw(self._match, self._player_names)
             pygame.display.flip()
             clock.tick(FRAMES_PER_SECOND)
         assert self._match.status is MatchStatus.RUNNING
@@ -200,7 +204,7 @@ class App:
         )
         self._match.tick()
         assert self._match.status is MatchStatus.PLAYER_2_WINS
-        renderer.draw(self._match)
+        renderer.draw(self._match, self._player_names)
         pygame.display.flip()
         print("snake2p smoke: body-touch win OK (PLAYER_2_WINS)")
 
@@ -214,7 +218,7 @@ class App:
         )
         self._match.tick()
         assert self._match.status is MatchStatus.TIE
-        renderer.draw(self._match)
+        renderer.draw(self._match, self._player_names)
         pygame.display.flip()
         print("snake2p smoke: head-on tie OK (TIE)")
 
@@ -229,7 +233,7 @@ class App:
         )
         self._match.tick()
         assert self._match.status is MatchStatus.TIE
-        renderer.draw(self._match)
+        renderer.draw(self._match, self._player_names)
         pygame.display.flip()
         print("snake2p smoke: head-swap tie OK (TIE)")
 
