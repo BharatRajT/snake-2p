@@ -1,6 +1,19 @@
-"""The App: owns the pygame window and the loop that drives the logic layer."""
+"""The App: owns the pygame window, the screen flow, and the loop.
+
+Screen flow (spec: Screens & flow; ticket 04), keyboard-only throughout:
+
+    Menu -> name entry -> Match <-> Paused -> Result -> Menu
+
+Key handling is factored out of the event loop into ``App._handle_key`` so
+the headless smoke run can drive the very same screens without real key
+events; the method returns True when the app should quit. Player Names live
+in this presentation-layer file and are passed to the Renderer for the
+result overlay — the logic layer stays pygame-free and name-agnostic.
+Nothing is persisted: every launch begins at the Menu with fresh defaults.
+"""
 
 import random
+from enum import Enum, auto
 
 import pygame
 
@@ -15,7 +28,11 @@ from snake2p.logic.arena import Arena, Cell
 from snake2p.logic.fruit import Fruit
 from snake2p.logic.match import Match, MatchStatus
 from snake2p.logic.snake import START_LENGTH, Direction, Snake
-from snake2p.presentation.renderer import Renderer
+from snake2p.presentation.renderer import (
+    Renderer,
+    _named_lengths_text,
+    _result_title,
+)
 
 # Bounded number of Match ticks for the headless smoke run (--smoke).
 SMOKE_TICKS = 16
@@ -30,10 +47,19 @@ SMOKE_GRASS_SEED = 777001
 SMOKE_STEER_CYCLE_P1 = (Direction.DOWN, Direction.RIGHT, Direction.UP, Direction.LEFT)
 SMOKE_STEER_CYCLE_P2 = (Direction.UP, Direction.LEFT, Direction.DOWN, Direction.RIGHT)
 
-# Frames of a finished Match before a keypress restarts the duel. Without
-# this grace, a held steering key (SDL auto-repeat) would restart the instant
-# the Match ends, before the player can see the result.
-RESTART_GRACE_FRAMES = 30
+# Player Name defaults and the length cap (spec: Screens & flow). Names are
+# presentation-only and never written to disk: every launch begins at the
+# Menu with fresh defaults.
+DEFAULT_PLAYER_NAMES: tuple[str, str] = ("Player 1", "Player 2")
+MAX_NAME_LENGTH = 12
+
+# Frames of a finished Match before a keypress returns to the Menu. Without
+# this grace, a held steering key (SDL auto-repeat) would leave the result
+# screen the instant the Match ends, before the player can see the outcome.
+RESULT_GRACE_FRAMES = 30
+
+# Seconds between Match ticks at the tick rate.
+TICK_INTERVAL = 1.0 / TICKS_PER_SECOND
 
 # Player 1 steers with W/A/S/D, Player 2 with the arrow keys (spec: Input).
 KEY_TO_DIRECTION_P1: dict[int, Direction] = {
@@ -48,6 +74,44 @@ KEY_TO_DIRECTION_P2: dict[int, Direction] = {
     pygame.K_DOWN: Direction.DOWN,
     pygame.K_RIGHT: Direction.RIGHT,
 }
+
+# Main Enter and numpad Enter both confirm a choice.
+CONFIRM_KEYS = frozenset((pygame.K_RETURN, pygame.K_KP_ENTER))
+# Up/Down move a selection; on name entry they also switch fields.
+NAVIGATION_KEYS = frozenset((pygame.K_UP, pygame.K_DOWN))
+
+
+def _char_from_key(key: int) -> str:
+    """The character a key code types, or "" when it types nothing.
+
+    The live loop passes each KEYDOWN event's translated character; the
+    smoke run drives typing through bare key codes, so letters and digits
+    fall back to their pygame key name (Space is special-cased because its
+    key name is the word "space").
+    """
+    if key == pygame.K_SPACE:
+        return " "
+    name = pygame.key.name(key)
+    return name if len(name) == 1 and name.isprintable() else ""
+
+
+class Screen(Enum):
+    """The screens of one launch (spec: Screens & flow)."""
+
+    MENU = auto()
+    """Start / Quit; every launch begins here."""
+
+    NAME_ENTRY = auto()
+    """Two editable Player Name fields; confirming starts the Match."""
+
+    MATCH = auto()
+    """A live duel; Esc pauses."""
+
+    PAUSED = auto()
+    """A frozen Match behind the pause overlay (Resume / Quit to menu)."""
+
+    RESULT = auto()
+    """A finished Match; any key returns to the Menu."""
 
 
 def _patch_components(grass: frozenset[Cell]) -> list[set[Cell]]:
@@ -79,18 +143,30 @@ def _patch_components(grass: frozenset[Cell]) -> list[set[Cell]]:
 
 
 class App:
-    """Runs one launch of Snake 2P: window, event loop, tick pump.
+    """Runs one launch of Snake 2P: window, screen flow, tick pump.
 
-    The logic layer (Match) advances at TICKS_PER_SECOND; rendering reads its
-    state every frame. W/A/S/D steer Player 1's Snake and the arrow keys
-    steer Player 2's; Esc (and closing the window) quits cleanly; any
-    keypress on a finished Match starts a fresh duel.
+    The logic layer (Match) advances at TICKS_PER_SECOND while the Match
+    screen is live; every other screen freezes it — paused, finished, or not
+    yet started. W/A/S/D steer Player 1's Snake and the arrow keys steer
+    Player 2's; Esc pauses during a Match. All key handling goes through
+    ``_handle_key``, which returns True when the app should quit; the live
+    loop and the headless smoke run drive the same screens through it.
     """
 
-    def __init__(self, smoke: bool = False) -> None:
+    def __init__(self, smoke: bool = False, rng: random.Random | None = None) -> None:
         self._smoke = smoke
-        self._match = Match.new()
+        # Optional deterministic source for Matches started through the
+        # screen flow; the smoke run seeds it, live launches use fresh
+        # randomness.
+        self._rng = rng
+        self._screen = Screen.MENU
+        self._menu_selection = 0
+        self._player_names = list(DEFAULT_PLAYER_NAMES)
+        self._name_field = 0
+        self._match: Match | None = None
+        self._pause_selection = 0
         self._match_over_age = 0
+        self._tick_accumulator = 0.0
 
     def run(self) -> int:
         pygame.init()
@@ -115,53 +191,198 @@ class App:
             )
         return 0
 
+    # -- Live loop ----------------------------------------------------------------
+
     def _run_live(self, renderer: Renderer, clock: pygame.time.Clock) -> None:
-        """The real-time loop: event handling plus the 8Hz tick pump."""
-        tick_interval = 1.0 / TICKS_PER_SECOND
-        tick_accumulator = 0.0
+        """The real-time loop: events, screen updates, the 8Hz tick pump."""
         running = True
         while running:
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     running = False
                 elif event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_ESCAPE:
-                        # Pause overlay (spec: Pause) arrives with ticket 04;
-                        # until then Esc quits cleanly.
+                    if self._handle_key(event.key, event.unicode):
                         running = False
-                    elif self._match.status is not MatchStatus.RUNNING:
-                        # A keypress starts a fresh duel once the grace
-                        # period has elapsed.
-                        if self._match_over_age >= RESTART_GRACE_FRAMES:
-                            self._restart()
-                    elif event.key in KEY_TO_DIRECTION_P1:
-                        self._match.steer(0, KEY_TO_DIRECTION_P1[event.key])
-                    elif event.key in KEY_TO_DIRECTION_P2:
-                        self._match.steer(1, KEY_TO_DIRECTION_P2[event.key])
 
             frame_seconds = clock.tick(FRAMES_PER_SECOND) / 1000.0
-            tick_accumulator += frame_seconds
-            while tick_accumulator >= tick_interval:
-                self._match.tick()
-                tick_accumulator -= tick_interval
-
-            if self._match.status is not MatchStatus.RUNNING:
-                self._match_over_age += 1
-            else:
-                self._match_over_age = 0
-
-            renderer.draw(self._match)
+            self._pump_ticks(frame_seconds)
+            self._update()
+            self._render(renderer)
             pygame.display.flip()
 
-    def _run_smoke(self, renderer: Renderer, clock: pygame.time.Clock) -> None:
-        """Scripted headless check of the duel (the AGENTS.md seam).
+    def _pump_ticks(self, frame_seconds: float) -> None:
+        """Advance the Match by the elapsed time — Match screen only.
 
-        Phases: two-Snake steering, wall death -> opponent wins, restart,
-        body-touch -> win, head-on -> TIE, head-swap -> TIE, grass
-        generation, grass body passage, grass head-on passage, grass swap
-        passage, and wall-vs-grass regression. Each phase prints a
-        checkpoint; a failed assertion crashes the run (non-zero exit).
+        Paused, finished, Menu and name entry pump no ticks: everything
+        freezes (spec: Pause).
         """
+        if self._screen is not Screen.MATCH or self._match is None:
+            return
+        self._tick_accumulator += frame_seconds
+        while (
+            self._tick_accumulator >= TICK_INTERVAL
+            and self._match.status is MatchStatus.RUNNING
+        ):
+            self._match.tick()
+            self._tick_accumulator -= TICK_INTERVAL
+
+    def _update(self) -> None:
+        """Per-frame screen transitions and result-grace accounting."""
+        if self._screen is Screen.MATCH:
+            if (
+                self._match is not None
+                and self._match.status is not MatchStatus.RUNNING
+            ):
+                # The duel is over: freeze into the result screen.
+                self._screen = Screen.RESULT
+                self._match_over_age = 0
+        elif self._screen is Screen.RESULT:
+            self._match_over_age += 1
+
+    def _render(self, renderer: Renderer) -> None:
+        """Draw the current screen."""
+        if self._screen is Screen.MENU:
+            renderer.draw_menu(self._menu_selection)
+        elif self._screen is Screen.NAME_ENTRY:
+            renderer.draw_name_entry(self._player_names, self._name_field)
+        else:
+            assert self._match is not None
+            renderer.draw(self._match, self._player_names)
+            if self._screen is Screen.PAUSED:
+                renderer.draw_pause(self._pause_selection)
+
+    # -- Key handling ----------------------------------------------------------------
+
+    def _handle_key(self, key: int, text: str = "") -> bool:
+        """Handle one keypress on the current screen; True means quit.
+
+        The event loop and the headless smoke run both drive the screens
+        through this method, so the flow is identical with and without a
+        window. ``text`` is the character the key typed; the smoke run
+        leaves it empty and types through bare key codes instead.
+        """
+        if self._screen is Screen.MENU:
+            return self._handle_menu_key(key)
+        if self._screen is Screen.NAME_ENTRY:
+            return self._handle_name_entry_key(key, text)
+        if self._screen is Screen.MATCH:
+            return self._handle_match_key(key)
+        if self._screen is Screen.PAUSED:
+            return self._handle_pause_key(key)
+        return self._handle_result_key(key)
+
+    def _handle_menu_key(self, key: int) -> bool:
+        if key in NAVIGATION_KEYS:
+            self._menu_selection = 1 - self._menu_selection
+        elif key in CONFIRM_KEYS:
+            if self._menu_selection == 0:
+                self._open_name_entry()
+            else:
+                return True  # Quit closes the app.
+        elif key == pygame.K_ESCAPE:
+            return True  # The Menu is the top level: Esc quits.
+        return False
+
+    def _handle_name_entry_key(self, key: int, text: str) -> bool:
+        if key == pygame.K_ESCAPE:
+            self._screen = Screen.MENU
+        elif key == pygame.K_TAB or key in NAVIGATION_KEYS:
+            self._name_field = 1 - self._name_field
+        elif key in CONFIRM_KEYS:
+            if self._name_field == 0:
+                self._name_field = 1
+            else:
+                self._start_match()
+        elif key == pygame.K_BACKSPACE:
+            field = self._name_field
+            self._player_names[field] = self._player_names[field][:-1]
+        else:
+            # The empty string is vacuously "printable", so check for
+            # content first; otherwise fall back to the key code.
+            typed = text if text and text.isprintable() else _char_from_key(key)
+            if typed:
+                field = self._name_field
+                self._player_names[field] = (
+                    self._player_names[field] + typed
+                )[:MAX_NAME_LENGTH]
+        return False
+
+    def _handle_match_key(self, key: int) -> bool:
+        if key == pygame.K_ESCAPE:
+            self._pause_selection = 0
+            self._screen = Screen.PAUSED
+        elif key in KEY_TO_DIRECTION_P1:
+            assert self._match is not None
+            self._match.steer(0, KEY_TO_DIRECTION_P1[key])
+        elif key in KEY_TO_DIRECTION_P2:
+            assert self._match is not None
+            self._match.steer(1, KEY_TO_DIRECTION_P2[key])
+        return False
+
+    def _handle_pause_key(self, key: int) -> bool:
+        if key == pygame.K_ESCAPE:
+            self._resume_match()
+        elif key in NAVIGATION_KEYS:
+            self._pause_selection = 1 - self._pause_selection
+        elif key in CONFIRM_KEYS:
+            if self._pause_selection == 0:
+                self._resume_match()
+            else:
+                self._return_to_menu()  # Quit to menu abandons the Match.
+        return False
+
+    def _handle_result_key(self, key: int) -> bool:
+        # Any key returns to the Menu — but only after the grace period,
+        # so a held steering key can't skip past the result.
+        if self._match_over_age >= RESULT_GRACE_FRAMES:
+            self._return_to_menu()
+        return False
+
+    # -- Screen transitions ----------------------------------------------------------------
+
+    def _open_name_entry(self) -> None:
+        """Open name entry with fresh default Player Names (no persistence)."""
+        self._player_names = list(DEFAULT_PLAYER_NAMES)
+        self._name_field = 0
+        self._screen = Screen.NAME_ENTRY
+
+    def _start_match(self) -> None:
+        """Start a fresh Match with the confirmed Player Names."""
+        self._match = Match.new(rng=self._rng)
+        self._match_over_age = 0
+        self._tick_accumulator = 0.0
+        self._screen = Screen.MATCH
+
+    def _resume_match(self) -> None:
+        """Leave the pause overlay; the frozen Match carries on."""
+        self._tick_accumulator = 0.0
+        self._screen = Screen.MATCH
+
+    def _return_to_menu(self) -> None:
+        """Leave the Match behind — finished or abandoned — for the Menu."""
+        self._match = None
+        self._match_over_age = 0
+        self._tick_accumulator = 0.0
+        self._menu_selection = 0
+        self._screen = Screen.MENU
+
+    # -- Headless smoke run ------------------------------------------------------------------
+
+    def _run_smoke(self, renderer: Renderer, clock: pygame.time.Clock) -> None:
+        """Scripted headless check of the duel, the screen flow, and the
+        grass patches (AGENTS.md seam).
+
+        Phases: two-Snake steering, wall death -> opponent wins, a fresh
+        Match, body-touch -> win, head-on -> TIE, head-swap -> TIE, then the
+        screen flow — Menu -> name entry -> Match, the pause freeze, quit to
+        menu, result -> menu, and a second playthrough — and finally the
+        grass checks: generation, body passage, head-on passage, swap
+        passage, and wall-vs-grass. Each phase prints a checkpoint; a failed
+        assertion crashes the run (non-zero exit).
+        """
+        # Deterministic source for every Match started through the flow.
+        self._rng = random.Random(SMOKE_SEED)
+
         # Phase 1 — steering: both Snakes cycle through safe local loops
         # near their starts, clear of the Walls and of each other.
         self._match = Match.new(rng=random.Random(SMOKE_SEED))
@@ -173,7 +394,7 @@ class App:
                 1, SMOKE_STEER_CYCLE_P2[step % len(SMOKE_STEER_CYCLE_P2)]
             )
             self._match.tick()
-            renderer.draw(self._match)
+            renderer.draw(self._match, self._player_names)
             pygame.display.flip()
             clock.tick(FRAMES_PER_SECOND)
         assert self._match.status is MatchStatus.RUNNING
@@ -194,7 +415,7 @@ class App:
                 1, SMOKE_STEER_CYCLE_P2[step % len(SMOKE_STEER_CYCLE_P2)]
             )
             self._match.tick()
-            renderer.draw(self._match)
+            renderer.draw(self._match, self._player_names)
             pygame.display.flip()
             clock.tick(FRAMES_PER_SECOND)
         assert self._match.status is MatchStatus.PLAYER_2_WINS
@@ -206,20 +427,19 @@ class App:
             f"(PLAYER_2_WINS at tick {self._match.tick_count})"
         )
 
-        # Phase 3 — restart: the same path a keypress takes on a finished
-        # Match; both fresh Snakes run straight across the Arena without
-        # meeting.
-        self._restart()
+        # Phase 3 — fresh Match: a brand-new Match runs straight across the
+        # Arena; the two Snakes never meet.
+        self._match = Match.new(rng=random.Random(SMOKE_SEED))
         assert self._match.status is MatchStatus.RUNNING
         assert self._match.tick_count == 0
         assert all(snake.length == START_LENGTH for snake in self._match.snakes)
         for _ in range(SMOKE_TICKS):
             self._match.tick()
-            renderer.draw(self._match)
+            renderer.draw(self._match, self._player_names)
             pygame.display.flip()
             clock.tick(FRAMES_PER_SECOND)
         assert self._match.status is MatchStatus.RUNNING
-        print(f"snake2p smoke: restart OK (fresh Match ran {SMOKE_TICKS} ticks)")
+        print(f"snake2p smoke: fresh match OK (fresh Match ran {SMOKE_TICKS} ticks)")
 
         # Phase 4 — body touch: Player 1's Head steps onto Player 2's Body;
         # Player 2 wins.
@@ -232,7 +452,7 @@ class App:
         )
         self._match.tick()
         assert self._match.status is MatchStatus.PLAYER_2_WINS
-        renderer.draw(self._match)
+        renderer.draw(self._match, self._player_names)
         pygame.display.flip()
         print("snake2p smoke: body-touch win OK (PLAYER_2_WINS)")
 
@@ -246,7 +466,7 @@ class App:
         )
         self._match.tick()
         assert self._match.status is MatchStatus.TIE
-        renderer.draw(self._match)
+        renderer.draw(self._match, self._player_names)
         pygame.display.flip()
         print("snake2p smoke: head-on tie OK (TIE)")
 
@@ -261,11 +481,149 @@ class App:
         )
         self._match.tick()
         assert self._match.status is MatchStatus.TIE
-        renderer.draw(self._match)
+        renderer.draw(self._match, self._player_names)
         pygame.display.flip()
         print("snake2p smoke: head-swap tie OK (TIE)")
 
-        # Phase 7 — grass generation: 3–5 patches, each 5–8 cells across at
+        # Phase 7 — screen flow: Menu -> name entry -> Match. Up/Down move
+        # the Menu selection, Enter opens name entry with fresh defaults;
+        # typing, the 12-char cap, Backspace and field switching all work,
+        # and confirming the second field starts the Match.
+        assert self._screen is Screen.MENU
+        self._smoke_frames(renderer, clock, 1)  # the Menu renders
+        self._handle_key(pygame.K_DOWN)
+        assert self._menu_selection == 1
+        self._handle_key(pygame.K_UP)
+        assert self._menu_selection == 0
+        self._handle_key(pygame.K_RETURN)
+        assert self._screen is Screen.NAME_ENTRY
+        assert self._player_names == list(DEFAULT_PLAYER_NAMES)
+        assert self._name_field == 0
+
+        # Typing appends to the active field; the cap holds at 12 chars.
+        for key in (pygame.K_n, pygame.K_o, pygame.K_v, pygame.K_a):
+            self._handle_key(key)
+        assert self._player_names[0] == "Player 1nova"
+        self._handle_key(pygame.K_b)  # a 13th character is rejected
+        assert self._player_names[0] == "Player 1nova"
+        self._handle_key(pygame.K_BACKSPACE)
+        assert self._player_names[0] == "Player 1nov"
+
+        # Tab and Up/Down switch fields; Enter on the first field steps to
+        # the second, and Enter on the second starts the Match.
+        self._handle_key(pygame.K_TAB)
+        assert self._name_field == 1
+        self._smoke_frames(renderer, clock, 1)  # name entry renders
+        self._handle_key(pygame.K_DOWN)
+        assert self._name_field == 0
+        self._handle_key(pygame.K_UP)
+        assert self._name_field == 1
+        self._handle_key(pygame.K_RETURN)
+        assert self._screen is Screen.MATCH
+        assert self._match is not None
+        assert self._match.status is MatchStatus.RUNNING
+        assert self._match.tick_count == 0
+        assert self._player_names[1] == "Player 2"  # the untouched field
+        self._smoke_frames(renderer, clock, 1)  # the Match renders live
+        print("snake2p smoke: screen flow OK (Menu -> name entry -> Match)")
+
+        # Phase 8 — pause: Esc freezes the Match completely — no ticks, no
+        # steering — and Resume carries it on.
+        self._smoke_frames(renderer, clock, 16)
+        ticks_before_pause = self._match.tick_count
+        assert ticks_before_pause > 0
+        self._handle_key(pygame.K_ESCAPE)
+        assert self._screen is Screen.PAUSED
+        self._smoke_frames(renderer, clock, 60)  # a full second of frames
+        assert self._screen is Screen.PAUSED
+        assert self._match.tick_count == ticks_before_pause  # frozen
+        self._handle_key(pygame.K_w)  # steering is ignored while paused
+        assert self._match.pending_directions == [None, None]
+        self._handle_key(pygame.K_RETURN)  # Resume is the default option
+        assert self._screen is Screen.MATCH
+        self._smoke_frames(renderer, clock, 16)
+        assert self._match.tick_count > ticks_before_pause  # ticking resumed
+        print("snake2p smoke: pause OK (Esc froze the Match; Resume resumed it)")
+
+        # Phase 9 — quit to menu: the pause overlay's second option abandons
+        # the Match and returns to the Menu.
+        self._handle_key(pygame.K_ESCAPE)
+        assert self._screen is Screen.PAUSED
+        self._handle_key(pygame.K_DOWN)
+        assert self._pause_selection == 1
+        self._handle_key(pygame.K_RETURN)
+        assert self._screen is Screen.MENU
+        assert self._match is None  # the abandoned Match is gone
+        print("snake2p smoke: quit to menu OK (Match abandoned)")
+
+        # Phase 10 — result: a full playthrough — Start, confirm the names,
+        # steer Player 1 into the top Wall — ends in PLAYER_2_WINS. Keys are
+        # ignored during the result's grace period; after it, any key
+        # returns to the Menu.
+        self._handle_key(pygame.K_RETURN)  # Start
+        assert self._screen is Screen.NAME_ENTRY
+        self._handle_key(pygame.K_RETURN)  # first field confirmed
+        self._handle_key(pygame.K_RETURN)  # second field: start the Match
+        assert self._screen is Screen.MATCH
+        self._handle_key(pygame.K_w)  # Player 1 climbs into the top Wall
+        frame_budget = (ARENA_ROWS // 2 + 8) * FRAMES_PER_SECOND // TICKS_PER_SECOND
+        for _ in range(frame_budget):
+            if self._screen is Screen.RESULT:
+                break
+            self._smoke_frames(renderer, clock, 1)
+        assert self._screen is Screen.RESULT
+        assert self._match is not None
+        assert self._match.status is MatchStatus.PLAYER_2_WINS
+
+        # The result overlay names the winner (or TIE!) with the final
+        # lengths — pinned here so a regression cannot slip through.
+        assert _result_title(MatchStatus.PLAYER_1_WINS, ("Ada", "Bob")) == "Ada WINS!"
+        assert _result_title(MatchStatus.PLAYER_2_WINS, ("Ada", "Bob")) == "Bob WINS!"
+        assert _result_title(MatchStatus.TIE, ("Ada", "Bob")) == "TIE!"
+        assert _named_lengths_text(self._match, ("Ada", "Bob")) == (
+            f"Ada length: {self._match.snakes[0].length}"
+            f"    Bob length: {self._match.snakes[1].length}"
+        )
+
+        # The grace period swallows the first keypress ...
+        self._handle_key(pygame.K_RETURN)
+        assert self._screen is Screen.RESULT
+        # ... then any key returns to the Menu.
+        self._smoke_frames(renderer, clock, RESULT_GRACE_FRAMES + 2)
+        self._handle_key(pygame.K_RETURN)
+        assert self._screen is Screen.MENU
+        assert self._match is None
+        print("snake2p smoke: result OK (PLAYER_2_WINS; any key -> Menu)")
+
+        # Phase 11 — second playthrough: from the Menu, Start -> names ->
+        # Match again, with fresh default names; then back to the Menu and
+        # the Quit option (and Esc) signal the app to close.
+        assert self._screen is Screen.MENU
+        self._handle_key(pygame.K_RETURN)
+        assert self._screen is Screen.NAME_ENTRY
+        assert self._player_names == list(DEFAULT_PLAYER_NAMES)
+        self._handle_key(pygame.K_RETURN)
+        self._handle_key(pygame.K_RETURN)
+        assert self._screen is Screen.MATCH
+        assert self._match is not None
+        assert self._match.tick_count == 0
+        assert all(snake.length == START_LENGTH for snake in self._match.snakes)
+        self._smoke_frames(renderer, clock, SMOKE_TICKS)
+        assert self._screen is Screen.MATCH
+        assert self._match.status is MatchStatus.RUNNING
+
+        self._handle_key(pygame.K_ESCAPE)  # pause, then quit to menu ...
+        assert self._screen is Screen.PAUSED
+        self._handle_key(pygame.K_DOWN)
+        self._handle_key(pygame.K_RETURN)
+        assert self._screen is Screen.MENU
+        self._handle_key(pygame.K_DOWN)
+        assert self._menu_selection == 1
+        assert self._handle_key(pygame.K_RETURN) is True  # Quit closes the app
+        assert self._handle_key(pygame.K_ESCAPE) is True  # Esc quits from the Menu
+        print("snake2p smoke: second playthrough and quit OK")
+
+        # Phase 12 — grass generation: 3–5 patches, each 5–8 cells across at
         # its widest, none on the six starting cells, deterministic per seed,
         # different across seeds.
         seeded = Match.new(rng=random.Random(SMOKE_GRASS_SEED))
@@ -285,7 +643,7 @@ class App:
             f"({len(components)} patches, seeded-deterministic)"
         )
 
-        # Phase 8 — head-to-body on grass: the collision cell is grass, so
+        # Phase 13 — head-to-body on grass: the collision cell is grass, so
         # the touch is nullified and the Match continues.
         self._match = self._scenario(
             [
@@ -298,12 +656,12 @@ class App:
         self._match.tick()
         assert self._match.status is MatchStatus.RUNNING
         assert self._match.snakes[0].head == (21, 10)
-        renderer.draw(self._match)
+        renderer.draw(self._match, self._player_names)
         pygame.display.flip()
         print("snake2p smoke: grass body passage OK (RUNNING)")
 
-        # Phase 9 — head-on on grass: the Heads pass over each other; no TIE,
-        # the Match continues.
+        # Phase 14 — head-on on grass: the Heads pass over each other; no
+        # TIE, the Match continues.
         self._match = self._scenario(
             [
                 Snake.at_start(10, 10, Direction.RIGHT),
@@ -316,11 +674,11 @@ class App:
         assert self._match.status is MatchStatus.RUNNING
         assert self._match.snakes[0].head == (11, 10)
         assert self._match.snakes[1].head == (11, 10)
-        renderer.draw(self._match)
+        renderer.draw(self._match, self._player_names)
         pygame.display.flip()
         print("snake2p smoke: grass head-on passage OK (RUNNING, not TIE)")
 
-        # Phase 10 — head swap with one grass cell: the exchange passes
+        # Phase 15 — head swap with one grass cell: the exchange passes
         # through (including its incidental Body contact); no TIE.
         self._match = self._scenario(
             [
@@ -334,11 +692,11 @@ class App:
         assert self._match.status is MatchStatus.RUNNING
         assert self._match.snakes[0].head == (11, 10)
         assert self._match.snakes[1].head == (10, 10)
-        renderer.draw(self._match)
+        renderer.draw(self._match, self._player_names)
         pygame.display.flip()
         print("snake2p smoke: grass swap passage OK (RUNNING)")
 
-        # Phase 11 — walls are never nullified by grass: a Head touching a
+        # Phase 16 — walls are never nullified by grass: a Head touching a
         # Wall beside grass still dies.
         self._match = self._scenario(
             [
@@ -350,9 +708,20 @@ class App:
         )
         self._match.tick()
         assert self._match.status is MatchStatus.PLAYER_2_WINS
-        renderer.draw(self._match)
+        renderer.draw(self._match, self._player_names)
         pygame.display.flip()
         print("snake2p smoke: wall-vs-grass OK (PLAYER_2_WINS)")
+
+    def _smoke_frames(
+        self, renderer: Renderer, clock: pygame.time.Clock, count: int
+    ) -> None:
+        """Run ``count`` frames of the live loop minus event handling."""
+        for _ in range(count):
+            self._pump_ticks(1.0 / FRAMES_PER_SECOND)
+            self._update()
+            self._render(renderer)
+            pygame.display.flip()
+            clock.tick(FRAMES_PER_SECOND)
 
     @staticmethod
     def _scenario(
@@ -373,8 +742,3 @@ class App:
             pending_directions=[None] * len(snakes),
             grass=grass,
         )
-
-    def _restart(self) -> None:
-        """Start a fresh Match — what a keypress on a finished Match does."""
-        self._match = Match.new()
-        self._match_over_age = 0

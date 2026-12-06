@@ -4,7 +4,8 @@ Launch: `uv run snake-2p` from the repo root (or `uv run python -m snake2p`).
 
 Headless launch check (the AGENTS.md verification seam): set
 SDL_VIDEODRIVER=dummy and SDL_AUDIODRIVER=dummy, then run with --smoke; the
-app runs a bounded number of Match ticks and exits cleanly.
+app drives the full screen flow (Menu -> name entry -> Match, pause, result)
+and a bounded number of Match ticks headlessly, then exits cleanly.
 """
 
 import argparse
@@ -21,7 +22,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--smoke",
         action="store_true",
-        help="headless launch check: run a bounded number of ticks, then exit",
+        help="headless launch check: drive the screens and duel logic, then exit",
     )
     args = parser.parse_args(argv)
     return App(smoke=args.smoke).run()
