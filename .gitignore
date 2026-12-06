@@ -1,0 +1,13 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Isolated dependencies (AGENTS.md: project-local .venv via uv — never commit)
+.venv/
+
+# OS / editor
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/
