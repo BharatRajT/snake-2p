@@ -17,6 +17,8 @@ SNAKE_COLORS: dict[int, dict[str, tuple[int, int, int]]] = {
     1: {"body": (64, 196, 224), "head": (140, 230, 245)},  # cyan
 }
 FRUIT_COLOR = (235, 82, 82)
+# Grass Patches: translucent green over the Arena floor (spec: Presentation).
+GRASS_COLOR = (86, 168, 74, 70)
 HUD_TEXT_COLOR = (188, 196, 210)
 OVERLAY_DIM_COLOR = (8, 10, 14, 150)
 OVERLAY_TEXT_COLOR = (236, 240, 248)
@@ -31,18 +33,20 @@ _RESULT_TITLES: dict[MatchStatus, str] = {
 class Renderer:
     """Flat, code-drawn rendering of the Match (spec: Presentation).
 
-    Ticket-03 scope: the two dueling Snakes (Player 1 lime green, Player 2
-    cyan) as flat squares with brighter Heads, the Fruit as a flat circle,
-    the HUD strip showing both lengths, and a result overlay for a finished
-    Match (winner or TIE, with final lengths). Shapes, colors, particles and
-    the disintegration are refined by ticket 08; Grass Patches and the
-    Power-up arrive with tickets 05 and 06.
+    Ticket-05 scope: the two dueling Snakes (Player 1 lime green, Player 2
+    cyan) as flat squares with brighter Heads, Grass Patches as translucent
+    green overlays on the Arena floor (under the Fruit and Snakes), the Fruit
+    as a flat circle, the HUD strip showing both lengths, and a result
+    overlay for a finished Match (winner or TIE, with final lengths). Shapes,
+    colors, particles and the disintegration are refined by ticket 08; the
+    Power-up arrives with ticket 06.
     """
 
     def __init__(self, surface: pygame.Surface) -> None:
         self._surface = surface
         self._hud_font = pygame.font.Font(None, 30)
         self._overlay_font = pygame.font.Font(None, 46)
+        self._grass_layer: pygame.Surface | None = None
 
     def draw(self, match: Match) -> None:
         surface = self._surface
@@ -68,12 +72,47 @@ class Renderer:
                 surface, GRID_LINE, (origin_x, y), (origin_x + arena_width, y)
             )
 
+        self._draw_grass(match, origin_x, origin_y, arena_width, arena_height)
         self._draw_fruit(match, origin_x, origin_y)
         for index, snake in enumerate(match.snakes):
             self._draw_snake(snake, index, origin_x, origin_y)
         self._draw_hud(match, origin_x, arena_height)
         if match.status is not MatchStatus.RUNNING:
             self._draw_result(match, arena)
+
+    def _draw_grass(
+        self,
+        match: Match,
+        origin_x: int,
+        origin_y: int,
+        arena_width: int,
+        arena_height: int,
+    ) -> None:
+        """Translucent Grass Patches on the Arena floor, under Fruit and Snakes.
+
+        The patches are rebuilt on a cached SRCALPHA layer every frame — the
+        cell count is small (well under 200), so this stays cheap at 60fps.
+        """
+        if (
+            self._grass_layer is None
+            or self._grass_layer.get_size() != (arena_width, arena_height)
+        ):
+            self._grass_layer = pygame.Surface(
+                (arena_width, arena_height), pygame.SRCALPHA
+            )
+        self._grass_layer.fill((0, 0, 0, 0))
+        for column, row in match.grass:
+            pygame.draw.rect(
+                self._grass_layer,
+                GRASS_COLOR,
+                pygame.Rect(
+                    column * CELL_SIZE + 1,
+                    row * CELL_SIZE + 1,
+                    CELL_SIZE - 2,
+                    CELL_SIZE - 2,
+                ),
+            )
+        self._surface.blit(self._grass_layer, (origin_x, origin_y))
 
     def _draw_snake(self, snake: Snake, index: int, origin_x: int, origin_y: int) -> None:
         colors = SNAKE_COLORS[index]

@@ -17,8 +17,8 @@ class Arena:
 
     The Arena is bounded by solid Walls (GLOSSARY: Wall): a Head that would
     leave the grid has touched a Wall. Cell contents (Grass Patches, Fruit,
-    Power-ups) are owned by the Match; Grass Patches arrive with ticket 05
-    and the Power-up with ticket 06.
+    Power-ups) are owned by the Match; Grass Patches are generated per Match
+    (see snake2p/logic/grass.py) and the Power-up arrives with ticket 06.
     """
 
     columns: int = ARENA_COLUMNS

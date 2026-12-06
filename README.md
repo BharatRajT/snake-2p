@@ -15,7 +15,9 @@ uv run snake-2p
 All dependencies are isolated in the project-local `.venv` (managed by uv);
 nothing is installed globally. The window is fixed and non-resizable at
 1100×700. W/A/S/D steer Player 1's Snake (lime green), the arrow keys steer
-Player 2's (cyan). When the Match ends — a winner or a TIE — the result is
+Player 2's (cyan). Translucent Grass Patches scatter across the Arena each
+Match: snake-vs-snake contact on a grass cell passes through without ending
+the Match. When the Match ends — a winner or a TIE — the result is
 shown with both final lengths, and any keypress starts a fresh duel. Esc
 quits.
 

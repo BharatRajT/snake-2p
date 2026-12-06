@@ -11,7 +11,7 @@ from snake2p.config import (
     WINDOW_HEIGHT,
     WINDOW_WIDTH,
 )
-from snake2p.logic.arena import Arena
+from snake2p.logic.arena import Arena, Cell
 from snake2p.logic.fruit import Fruit
 from snake2p.logic.match import Match, MatchStatus
 from snake2p.logic.snake import START_LENGTH, Direction, Snake
@@ -21,6 +21,9 @@ from snake2p.presentation.renderer import Renderer
 SMOKE_TICKS = 16
 # Fixed seed so the smoke run's Fruit placement is deterministic.
 SMOKE_SEED = 20261206
+# Fixed seed for the grass-generation smoke phase (distinct from SMOKE_SEED
+# so the checked layout is not the same one the steering phases play on).
+SMOKE_GRASS_SEED = 777001
 # Steering cycles for the smoke run: consecutive headings are never opposites,
 # so every steer lands, and each cycle keeps its Snake looping in a small
 # safe area near its start, clear of the Walls.
@@ -45,6 +48,34 @@ KEY_TO_DIRECTION_P2: dict[int, Direction] = {
     pygame.K_DOWN: Direction.DOWN,
     pygame.K_RIGHT: Direction.RIGHT,
 }
+
+
+def _patch_components(grass: frozenset[Cell]) -> list[set[Cell]]:
+    """Smoke-only helper: split grass cells into 4-connected components.
+
+    Each component is one Grass Patch; generation keeps seeds far enough
+    apart that blobs never touch, so components map 1:1 to patches.
+    """
+    remaining = set(grass)
+    components: list[set[Cell]] = []
+    while remaining:
+        start = remaining.pop()
+        component = {start}
+        stack = [start]
+        while stack:
+            column, row = stack.pop()
+            for neighbour in (
+                (column + 1, row),
+                (column - 1, row),
+                (column, row + 1),
+                (column, row - 1),
+            ):
+                if neighbour in remaining:
+                    remaining.remove(neighbour)
+                    component.add(neighbour)
+                    stack.append(neighbour)
+        components.append(component)
+    return components
 
 
 class App:
@@ -126,9 +157,10 @@ class App:
         """Scripted headless check of the duel (the AGENTS.md seam).
 
         Phases: two-Snake steering, wall death -> opponent wins, restart,
-        body-touch -> win, head-on -> TIE, head-swap -> TIE. Each phase
-        prints a checkpoint; a failed assertion crashes the run (non-zero
-        exit).
+        body-touch -> win, head-on -> TIE, head-swap -> TIE, grass
+        generation, grass body passage, grass head-on passage, grass swap
+        passage, and wall-vs-grass regression. Each phase prints a
+        checkpoint; a failed assertion crashes the run (non-zero exit).
         """
         # Phase 1 — steering: both Snakes cycle through safe local loops
         # near their starts, clear of the Walls and of each other.
@@ -233,8 +265,101 @@ class App:
         pygame.display.flip()
         print("snake2p smoke: head-swap tie OK (TIE)")
 
+        # Phase 7 — grass generation: 3–5 patches, each 5–8 cells across at
+        # its widest, none on the six starting cells, deterministic per seed,
+        # different across seeds.
+        seeded = Match.new(rng=random.Random(SMOKE_GRASS_SEED))
+        assert seeded.grass == Match.new(rng=random.Random(SMOKE_GRASS_SEED)).grass
+        starting = {cell for snake in seeded.snakes for cell in snake.segments}
+        assert not seeded.grass & starting, "grass covers a starting cell"
+        components = _patch_components(seeded.grass)
+        assert 3 <= len(components) <= 5, f"expected 3–5 patches, got {len(components)}"
+        for patch in components:
+            width = len({cell[0] for cell in patch})
+            height = len({cell[1] for cell in patch})
+            assert 5 <= max(width, height) <= 8, f"patch spans {width}x{height}"
+        other = Match.new(rng=random.Random(SMOKE_GRASS_SEED + 1)).grass
+        assert other != seeded.grass, "grass layout is fixed across seeds"
+        print(
+            f"snake2p smoke: grass generation OK "
+            f"({len(components)} patches, seeded-deterministic)"
+        )
+
+        # Phase 8 — head-to-body on grass: the collision cell is grass, so
+        # the touch is nullified and the Match continues.
+        self._match = self._scenario(
+            [
+                Snake.at_start(21, 9, Direction.DOWN),
+                Snake.at_start(20, 10, Direction.LEFT),
+            ],
+            (5, 5),
+            grass=frozenset({(21, 10)}),
+        )
+        self._match.tick()
+        assert self._match.status is MatchStatus.RUNNING
+        assert self._match.snakes[0].head == (21, 10)
+        renderer.draw(self._match)
+        pygame.display.flip()
+        print("snake2p smoke: grass body passage OK (RUNNING)")
+
+        # Phase 9 — head-on on grass: the Heads pass over each other; no TIE,
+        # the Match continues.
+        self._match = self._scenario(
+            [
+                Snake.at_start(10, 10, Direction.RIGHT),
+                Snake.at_start(12, 10, Direction.LEFT),
+            ],
+            (50, 40),
+            grass=frozenset({(11, 10)}),
+        )
+        self._match.tick()
+        assert self._match.status is MatchStatus.RUNNING
+        assert self._match.snakes[0].head == (11, 10)
+        assert self._match.snakes[1].head == (11, 10)
+        renderer.draw(self._match)
+        pygame.display.flip()
+        print("snake2p smoke: grass head-on passage OK (RUNNING, not TIE)")
+
+        # Phase 10 — head swap with one grass cell: the exchange passes
+        # through (including its incidental Body contact); no TIE.
+        self._match = self._scenario(
+            [
+                Snake.at_start(10, 10, Direction.RIGHT),
+                Snake.at_start(11, 10, Direction.LEFT),
+            ],
+            (50, 40),
+            grass=frozenset({(11, 10)}),
+        )
+        self._match.tick()
+        assert self._match.status is MatchStatus.RUNNING
+        assert self._match.snakes[0].head == (11, 10)
+        assert self._match.snakes[1].head == (10, 10)
+        renderer.draw(self._match)
+        pygame.display.flip()
+        print("snake2p smoke: grass swap passage OK (RUNNING)")
+
+        # Phase 11 — walls are never nullified by grass: a Head touching a
+        # Wall beside grass still dies.
+        self._match = self._scenario(
+            [
+                Snake.at_start(0, 10, Direction.LEFT),
+                Snake.at_start(50, 40, Direction.RIGHT),
+            ],
+            (45, 26),
+            grass=frozenset({(0, 9), (0, 11)}),
+        )
+        self._match.tick()
+        assert self._match.status is MatchStatus.PLAYER_2_WINS
+        renderer.draw(self._match)
+        pygame.display.flip()
+        print("snake2p smoke: wall-vs-grass OK (PLAYER_2_WINS)")
+
     @staticmethod
-    def _scenario(snakes: list[Snake], fruit_cell: tuple[int, int]) -> Match:
+    def _scenario(
+        snakes: list[Snake],
+        fruit_cell: tuple[int, int],
+        grass: frozenset[Cell] = frozenset(),
+    ) -> Match:
         """A hand-built Match for a deterministic collision scenario.
 
         The Fruit is parked far from the scripted action so eating cannot
@@ -246,6 +371,7 @@ class App:
             fruit=Fruit(cell=fruit_cell),
             rng=random.Random(SMOKE_SEED),
             pending_directions=[None] * len(snakes),
+            grass=grass,
         )
 
     def _restart(self) -> None:

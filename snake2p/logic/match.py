@@ -20,6 +20,12 @@ Simultaneous resolution (spec: Collisions & outcomes), in order:
    tail still occupies it and the touch is lethal.
 A Head passing through its own Body is never lethal. If both Snakes die in
 the same tick by any combination of causes, the Match is a TIE.
+
+Grass Patches nullify the snake-vs-snake causes on the collision cell (spec:
+Grass Patches): head-to-body on grass passes through; head-on on grass passes
+over each other instead of tying; a swap passes through when either of its two
+cells is grass — including the incidental Body contact of the exchange. Walls
+are never nullified.
 """
 
 import random
@@ -28,6 +34,7 @@ from enum import Enum, auto
 
 from snake2p.logic.arena import Arena, Cell
 from snake2p.logic.fruit import Fruit
+from snake2p.logic.grass import generate_grass
 from snake2p.logic.snake import Direction, Snake
 
 #: Column of Player 1's starting Head; Player 2 mirrors it on the right
@@ -58,10 +65,10 @@ class Match:
     """One round of play.
 
     Owns the Arena, the two dueling Snakes (index 0 is Player 1, index 1 is
-    Player 2), the single Fruit, and the Match status. ``tick()`` advances
-    everything by one tick; ``steer()`` queues a heading for the next tick.
-    State is only ever mutated through these two methods and the ``new()``
-    factory.
+    Player 2), the single Fruit, the Match's Grass Patches, and the status.
+    ``tick()`` advances everything by one tick; ``steer()`` queues a heading
+    for the next tick. State is only ever mutated through these two methods
+    and the ``new()`` factory.
     """
 
     arena: Arena
@@ -71,11 +78,17 @@ class Match:
     tick_count: int = 0
     rng: random.Random = field(default_factory=random.Random, repr=False)
     pending_directions: list[Direction | None] = field(default_factory=list)
+    #: The Grass Patches of this Match (GLOSSARY): cells where snake-vs-snake
+    #: contact does not end the Match. Empty by default so hand-built
+    #: scenarios stay simple. Deliberately last: later tickets append their
+    #: fields here without shifting positional constructor arguments.
+    grass: frozenset[Cell] = frozenset()
 
     @classmethod
     def new(cls, rng: random.Random | None = None) -> "Match":
         """Start a fresh Match: two Snakes at length 3 on opposing sides,
-        facing each other (P1 left facing right, P2 right facing left).
+        facing each other (P1 left facing right, P2 right facing left), with
+        Grass Patches generated across the Arena.
 
         ``rng`` may be injected for deterministic runs (headless checks);
         by default a fresh random source is used.
@@ -87,14 +100,14 @@ class Match:
             Snake.at_start(START_COLUMN, row, Direction.RIGHT),
             Snake.at_start(arena.columns - 1 - START_COLUMN, row, Direction.LEFT),
         ]
+        occupied = frozenset(cell for snake in snakes for cell in snake.segments)
         return cls(
             arena=arena,
             snakes=snakes,
-            fruit=Fruit.spawn(
-                rng, arena, frozenset(cell for snake in snakes for cell in snake.segments)
-            ),
+            fruit=Fruit.spawn(rng, arena, occupied),
             rng=rng,
             pending_directions=[None, None],
+            grass=generate_grass(rng, arena, occupied),
         )
 
     def steer(self, player: int, direction: Direction) -> None:
@@ -149,28 +162,51 @@ class Match:
         # that die this tick.
         died = [False, False]
 
-        # 1. Walls: a Head leaving the grid has touched a Wall.
+        # 1. Walls: a Head leaving the grid has touched a Wall. Never
+        # nullified by grass.
         for index, new_head in enumerate(new_heads):
             if not self.arena.contains(new_head):
                 died[index] = True
 
-        # 2. Head-on: both Heads entering the same cell.
-        if new_heads[0] == new_heads[1]:
-            died[0] = died[1] = True
+        # Grass nullification (spec: Grass Patches): the collision CELL
+        # decides whether a snake-vs-snake event happens at all.
+        def on_grass(cell: Cell) -> bool:
+            return cell in self.grass
 
-        # 3. Swap: Heads exchanging cells counts as head-on.
+        # 2. Head-on: both Heads entering the same cell. On grass they pass
+        # over each other — nullified, the Match continues; otherwise both
+        # die (a TIE).
+        passed_through = False
+        if new_heads[0] == new_heads[1]:
+            if on_grass(new_heads[0]):
+                passed_through = True
+            else:
+                died[0] = died[1] = True
+
+        # 3. Swap: Heads exchanging cells counts as head-on. When either of
+        # the two cells is grass the exchange passes through — including the
+        # incidental Body contact of the swap; otherwise both die.
         elif (
             new_heads[0] == turned_snakes[1].head
             and new_heads[1] == turned_snakes[0].head
         ):
-            died[0] = died[1] = True
+            if on_grass(new_heads[0]) or on_grass(new_heads[1]):
+                passed_through = True
+            else:
+                died[0] = died[1] = True
 
         # 4. Body: a Head entering the opposing Snake's post-move Body
-        # (neck included; Head-to-Head cases are covered by 2 and 3).
-        # Own-Body passage is never lethal, so only cross-Snakes are checked.
-        for index, other in enumerate((1, 0)):
-            if not died[index] and new_heads[index] in candidates[other].segments[1:]:
-                died[index] = True
+        # (neck included) dies — unless the collision cell is grass, or the
+        # Head is passing through a head-on/swap event. Own-Body passage is
+        # never lethal, so only cross-Snakes are checked.
+        if not passed_through:
+            for index, other in enumerate((1, 0)):
+                if (
+                    not died[index]
+                    and not on_grass(new_heads[index])
+                    and new_heads[index] in candidates[other].segments[1:]
+                ):
+                    died[index] = True
 
         if any(died):
             # Death before growth/respawn: the world freezes at its
