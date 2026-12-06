@@ -75,7 +75,7 @@ def _eat() -> list[float]:
 
 
 def _sparkle() -> list[float]:
-    """Three high shimmering notes for the Power-up pickup."""
+    """Three high shimmering notes for eating the Power-up."""
     return _concat(
         _tone(1568.0, 0.045, 0.4),
         _gap(0.008),

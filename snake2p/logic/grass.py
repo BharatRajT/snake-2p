@@ -48,7 +48,15 @@ def generate_grass(
         placed = False
         for _attempt in range(MAX_SEED_ATTEMPTS):
             seed = (rng.randrange(arena.columns), rng.randrange(arena.rows))
-            if seed in protected or seed in cells or not _seeds_apart(seed, seeds):
+            if seed in protected or seed in cells:
+                continue
+            # Two-tier placement: the first half of the attempts keeps the
+            # patches well separated; if that proves impossible, the second
+            # half drops the separation rule (overlap with existing cells is
+            # still forbidden), so the patch count is a hard guarantee short
+            # of a physically full Arena.
+            relaxed = _attempt >= MAX_SEED_ATTEMPTS // 2
+            if not relaxed and not _seeds_apart(seed, seeds):
                 continue
             extent = rng.randint(MIN_EXTENT, MAX_EXTENT)
             blob = _grow_blob(rng, arena, protected | cells, extent, seed)
@@ -58,8 +66,9 @@ def generate_grass(
                 placed = True
                 break
         if not placed:
-            # Accepted as a missing patch rather than an error: the Arena
-            # has ~4700 cells and a patch set covers well under 200.
+            # Unreachable in practice: the Arena has ~4700 cells and a full
+            # patch set covers well under 200, so even relaxed seeding
+            # always finds room.
             continue
     return frozenset(cells)
 

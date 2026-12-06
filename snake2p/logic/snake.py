@@ -89,8 +89,8 @@ class Snake:
     def moved_to(self, new_head: Cell, grow: bool) -> "Snake":
         """The Snake after one tick with its Head at ``new_head``.
 
-        The Body follows the old segments; the tail cell is vacated unless
-        ``grow`` is set (the Snake ate a Fruit this tick).
+        The Body follows the old segments; the trailing Body cell is vacated
+        unless ``grow`` is set (the Snake ate a Fruit this tick).
         """
         body = self.segments if grow else self.segments[:-1]
         return Snake(segments=(new_head,) + body, direction=self.direction)

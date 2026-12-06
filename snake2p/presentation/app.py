@@ -15,6 +15,7 @@ Nothing is persisted: every launch begins at the Menu with fresh defaults.
 import io
 import random
 import wave
+from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 
@@ -192,6 +193,22 @@ class _RecordingSfx:
         self.calls.append(name)
 
 
+@dataclass(frozen=True)
+class _MatchEventState:
+    """The diffable event surface of a Match (tickets 07/08).
+
+    Named fields replace the old positional tuple: the per-frame event diff
+    reads intent, not indices.
+    """
+
+    fruit_cell: Cell
+    fruit_kind: str
+    powerup: Cell | None
+    powerup_ticks: int
+    status: MatchStatus
+    aura_ticks: tuple[int, int]
+
+
 class App:
     """Runs one launch of Snake 2P: window, screen flow, tick pump.
 
@@ -217,8 +234,8 @@ class App:
         # Sound: real synthesized SFX by default; the smoke run injects a
         # recorder to verify trigger wiring without a mixer.
         self._sfx = sfx if sfx is not None else SfxPlayer()
-        # Diff baseline for match-event audio detection (ticket 07).
-        self._audio_state: tuple | None = None
+        # Diff baseline for match-event detection (tickets 07/08).
+        self._audio_state: _MatchEventState | None = None
         # Particles + the staggered disintegration queue (ticket 08).
         self._particles = ParticleSystem()
         self._disintegration_age = 0
@@ -338,16 +355,17 @@ class App:
 
     # -- Match audio -------------------------------------------------------------------
 
-    def _audio_snapshot(self) -> tuple | None:
-        """The diffable event surface of the current Match (ticket 07)."""
+    def _audio_snapshot(self) -> _MatchEventState | None:
+        """The diffable event surface of the current Match (tickets 07/08)."""
         if self._match is None:
             return None
-        return (
-            self._match.fruit.cell,
-            self._match.fruit.kind,
-            self._match.powerup,
-            self._match.status,
-            self._match.aura_ticks,
+        return _MatchEventState(
+            fruit_cell=self._match.fruit.cell,
+            fruit_kind=self._match.fruit.kind,
+            powerup=self._match.powerup,
+            powerup_ticks=self._match.powerup_ticks,
+            status=self._match.status,
+            aura_ticks=self._match.aura_ticks,
         )
 
     def _play_match_audio(self) -> None:
@@ -365,22 +383,30 @@ class App:
         self._audio_state = after
         if before is None or after is None:
             return
-        if before[0] != after[0]:
+        if before.fruit_cell != after.fruit_cell:
             self._sfx.play("eat")
             self._particles.burst(
-                self._cell_center(before[0]),
-                FRUIT_COLORS.get(before[1], FRUIT_COLORS["apple"]),
+                self._cell_center(before.fruit_cell),
+                FRUIT_COLORS.get(before.fruit_kind, FRUIT_COLORS["apple"]),
                 count=12,
             )
+        if before.powerup is not None and after.powerup is None:
+            # The Power-up was eaten (sparkle) unless it silently vanished:
+            # a vanish only happens at exactly 1 lifetime tick left, so a
+            # higher count — or an arming Aura — means eaten. (Residual
+            # edge: eaten at exactly 1 tick left with a full Aura — too
+            # rare to track through a state diff.)
+            eaten = any(
+                a > b for a, b in zip(after.aura_ticks, before.aura_ticks)
+            ) or before.powerup_ticks > 1
+            if eaten:
+                self._sfx.play("sparkle")
         if (
-            before[2] is not None
-            and after[2] is None
-            and any(a > b for a, b in zip(after[4], before[4]))
+            before.status is MatchStatus.RUNNING
+            and after.status is not MatchStatus.RUNNING
         ):
-            self._sfx.play("sparkle")
-        if before[3] is MatchStatus.RUNNING and after[3] is not MatchStatus.RUNNING:
             self._sfx.play("death")
-            self._sfx.play("tie" if after[3] is MatchStatus.TIE else "win")
+            self._sfx.play("tie" if after.status is MatchStatus.TIE else "win")
 
     def _cell_center(self, cell: Cell) -> tuple[int, int]:
         """The window-pixel center of an Arena cell (particles are drawn in
@@ -829,7 +855,7 @@ class App:
         # different across seeds.
         seeded = Match.new(rng=random.Random(SMOKE_GRASS_SEED))
         assert seeded.grass == Match.new(rng=random.Random(SMOKE_GRASS_SEED)).grass
-        starting = {cell for snake in seeded.snakes for cell in snake.segments}
+        starting = seeded.occupied_cells()
         assert not seeded.grass & starting, "grass covers a starting cell"
         components = _patch_components(seeded.grass)
         assert 3 <= len(components) <= 5, f"expected 3–5 patches, got {len(components)}"
@@ -929,9 +955,7 @@ class App:
         self._match.tick()
         assert self._match.powerup is not None
         assert self._match.powerup_ticks == POWERUP_LIFETIME_TICKS
-        occupied = {
-            cell for snake in self._match.snakes for cell in snake.segments
-        } | {(45, 26)}
+        occupied = self._match.occupied_cells() | {(45, 26)}
         assert self._match.powerup not in occupied
         renderer.draw(self._match, self._player_names)
         pygame.display.flip()

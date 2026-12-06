@@ -15,11 +15,11 @@ Simultaneous resolution (spec: Collisions & outcomes), in order:
 3. Swap — Heads exchanging cells die (a TIE); it counts as head-on.
 4. Body — a Head entering a cell of the opposing Snake's post-move Body
    (its neck included) dies; the opposing Snake wins. A Head entering the
-   cell the opposing tail vacates this tick survives when the opponent did
-   not eat (the cell is empty at tick end); if the opponent ate, the grown
-   tail still occupies it and the touch is lethal. The touch is also
-   nullified when the collision cell is a Grass Patch or when the touching
-   Snake's Aura is active (see below).
+   cell the opposing Body's trailing segment vacates this tick survives
+   when the opponent did not eat (the cell is empty at tick end); if the
+   opponent ate, the grown trailing segment still occupies it and the touch
+   is lethal. The touch is also nullified when the collision cell is a
+   Grass Patch or when the touching Snake's Aura is active (see below).
 A Head passing through its own Body is never lethal. If both Snakes die in
 the same tick by any combination of causes, the Match is a TIE.
 
@@ -154,6 +154,16 @@ class Match:
             return
         self.pending_directions[player] = direction
 
+    def occupied_cells(self) -> frozenset[Cell]:
+        """Every cell the two Snakes currently cover (Heads and Bodies).
+
+        The exclusion set for Fruit and Power-up spawns (spec: Fruit — a
+        "uniformly random empty cell"; Power-up — a "random empty cell").
+        """
+        return frozenset(
+            cell for snake in self.snakes for cell in snake.segments
+        )
+
     def tick(self) -> None:
         """Advance the Match by one tick (~1/8 s of play at 8 ticks/sec).
 
@@ -269,9 +279,12 @@ class Match:
         # empty (spec: Fruit).
         self.snakes = candidates
         if any(ate):
-            occupied = frozenset(
-                cell for snake in self.snakes for cell in snake.segments
-            )
+            # The respawn excludes Snake cells AND the Power-up's cell —
+            # symmetric with the Power-up spawn, which excludes the Fruit's
+            # cell (spec: Fruit — a uniformly random EMPTY cell).
+            occupied = self.occupied_cells()
+            if self.powerup is not None:
+                occupied = occupied | {self.powerup}
             self.fruit = Fruit.spawn(self.rng, self.arena, occupied)
 
         # Power-up state updates (only reached when the Match continues):
@@ -290,9 +303,7 @@ class Match:
             for index, ticks in enumerate(self.aura_ticks)
         )
         if self.powerup is None and self.rng.random() < POWERUP_SPAWN_CHANCE:
-            occupied = frozenset(
-                cell for snake in self.snakes for cell in snake.segments
-            ) | {self.fruit.cell}
+            occupied = self.occupied_cells() | {self.fruit.cell}
             empty = [cell for cell in self.arena.cells() if cell not in occupied]
             if empty:
                 self.powerup = self.rng.choice(empty)

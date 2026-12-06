@@ -12,7 +12,7 @@ in; the logic layer stays name-agnostic.
 """
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import pygame
 
@@ -193,7 +193,7 @@ class Renderer:
                 (arena_width, arena_height), pygame.SRCALPHA
             )
         self._aura_layer.fill((0, 0, 0, 0))
-        phase = (pygame.time.get_ticks() % PULSE_PERIOD_MS) / PULSE_PERIOD_MS
+        phase = _pulse_phase()
         alpha = int(AURA_GLOW_ALPHA * (0.65 + 0.35 * math.sin(math.tau * phase)))
         for index, snake in enumerate(match.snakes):
             if match.aura_ticks[index] <= 0:
@@ -248,7 +248,7 @@ class Renderer:
             origin_x + column * CELL_SIZE + CELL_SIZE // 2,
             origin_y + row * CELL_SIZE + CELL_SIZE // 2,
         )
-        phase = (pygame.time.get_ticks() % PULSE_PERIOD_MS) / PULSE_PERIOD_MS
+        phase = _pulse_phase()
         scale = 0.85 + 0.2 * math.sin(math.tau * phase)
         outer = (CELL_SIZE / 2 + 2) * scale
         pygame.draw.polygon(
@@ -464,7 +464,9 @@ def _draw_watermelon(surface: pygame.Surface, center: tuple[int, int]) -> None:
         pygame.draw.circle(surface, (40, 30, 30), (center[0] + dx, center[1] + 2), 1)
 
 
-_FRUIT_SHAPE_DRAWERS: dict[str, object] = {
+_FRUIT_SHAPE_DRAWERS: dict[
+    str, Callable[[pygame.Surface, tuple[int, int]], None]
+] = {
     "banana": _draw_banana,
     "apple": _draw_apple,
     "grapes": _draw_grapes,
@@ -475,6 +477,11 @@ _FRUIT_SHAPE_DRAWERS: dict[str, object] = {
 
 
 # -- Shared helpers ------------------------------------------------------------------
+
+
+def _pulse_phase() -> float:
+    """The shared 0..1 wall-clock pulse phase (star + Aura glow)."""
+    return (pygame.time.get_ticks() % PULSE_PERIOD_MS) / PULSE_PERIOD_MS
 
 
 def _result_title(status: MatchStatus, player_names: Sequence[str]) -> str:
