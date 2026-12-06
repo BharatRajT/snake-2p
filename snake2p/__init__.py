@@ -1,0 +1,1 @@
+"""Snake 2P — a two-player Snake duel for two humans sharing one machine."""
