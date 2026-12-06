@@ -17,7 +17,9 @@ Simultaneous resolution (spec: Collisions & outcomes), in order:
    (its neck included) dies; the opposing Snake wins. A Head entering the
    cell the opposing tail vacates this tick survives when the opponent did
    not eat (the cell is empty at tick end); if the opponent ate, the grown
-   tail still occupies it and the touch is lethal.
+   tail still occupies it and the touch is lethal. The touch is also
+   nullified when the collision cell is a Grass Patch or when the touching
+   Snake's Aura is active (see below).
 A Head passing through its own Body is never lethal. If both Snakes die in
 the same tick by any combination of causes, the Match is a TIE.
 
@@ -26,12 +28,29 @@ Grass Patches): head-to-body on grass passes through; head-on on grass passes
 over each other instead of tying; a swap passes through when either of its two
 cells is grass — including the incidental Body contact of the exchange. Walls
 are never nullified.
+
+Power-up (GLOSSARY): at most one lies in the Arena. While none is present,
+each tick rolls POWERUP_SPAWN_CHANCE to place one on a uniformly random
+empty cell (grass cells are valid; snake cells and the Fruit's cell are
+excluded); it vanishes after POWERUP_LIFETIME_SECONDS if uneaten. A Head
+landing on it eats it — eating resolves with movement, so the Aura is active
+from that same tick (the shield arrives in time), and a Head on the vanishing
+cell wins over the vanish. The eater's Aura lasts POWERUP_EFFECT_SECONDS: it
+nullifies opposing-Body contact ONLY (stacking with grass — either
+nullification suffices); head-on remains a TIE and walls still kill mid-Aura.
+Both snakes hold Auras independently. Power-up state updates resolve only
+when the Match continues: death freezes the world before they apply.
 """
 
 import random
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
+from snake2p.config import (
+    POWERUP_EFFECT_TICKS,
+    POWERUP_LIFETIME_TICKS,
+    POWERUP_SPAWN_CHANCE,
+)
 from snake2p.logic.arena import Arena, Cell
 from snake2p.logic.fruit import Fruit
 from snake2p.logic.grass import generate_grass
@@ -65,10 +84,11 @@ class Match:
     """One round of play.
 
     Owns the Arena, the two dueling Snakes (index 0 is Player 1, index 1 is
-    Player 2), the single Fruit, the Match's Grass Patches, and the status.
-    ``tick()`` advances everything by one tick; ``steer()`` queues a heading
-    for the next tick. State is only ever mutated through these two methods
-    and the ``new()`` factory.
+    Player 2), the single Fruit, the Match's Grass Patches, any Power-up in
+    the Arena with its countdown, the per-snake Aura countdowns, and the
+    status. ``tick()`` advances everything by one tick; ``steer()`` queues a
+    heading for the next tick. State is only ever mutated through these two
+    methods and the ``new()`` factory.
     """
 
     arena: Arena
@@ -83,6 +103,14 @@ class Match:
     #: scenarios stay simple. Deliberately last: later tickets append their
     #: fields here without shifting positional constructor arguments.
     grass: frozenset[Cell] = frozenset()
+    #: The Power-up currently in the Arena (GLOSSARY), if any, by cell.
+    #: At most one exists at a time.
+    powerup: Cell | None = None
+    #: Ticks remaining before an uneaten Power-up vanishes.
+    powerup_ticks: int = 0
+    #: Remaining Aura ticks per snake (GLOSSARY: Aura), by index. An active
+    #: Aura lets that Snake pass through the opposing Body. Independent.
+    aura_ticks: tuple[int, int] = (0, 0)
 
     @classmethod
     def new(cls, rng: random.Random | None = None) -> "Match":
@@ -149,6 +177,19 @@ class Match:
             delta_column, delta_row = snake.direction.delta
             new_heads.append((head_column + delta_column, head_row + delta_row))
 
+        # Power-up eating resolves WITH movement: the Aura is active from
+        # this same tick (the shield arrives in time), and a Head on the
+        # vanishing cell wins over the vanish.
+        powerup_eaten = -1
+        if self.powerup is not None:
+            for index, new_head in enumerate(new_heads):
+                if new_head == self.powerup:
+                    powerup_eaten = index
+                    break
+        aura_active = [ticks > 0 for ticks in self.aura_ticks]
+        if powerup_eaten >= 0:
+            aura_active[powerup_eaten] = True
+
         # Candidate post-move Snakes (growth included when a Head is on the
         # Fruit's cell). Collisions resolve against these — where each Body
         # actually ends up at tick end.
@@ -163,7 +204,7 @@ class Match:
         died = [False, False]
 
         # 1. Walls: a Head leaving the grid has touched a Wall. Never
-        # nullified by grass.
+        # nullified by grass or Aura.
         for index, new_head in enumerate(new_heads):
             if not self.arena.contains(new_head):
                 died[index] = True
@@ -175,7 +216,8 @@ class Match:
 
         # 2. Head-on: both Heads entering the same cell. On grass they pass
         # over each other — nullified, the Match continues; otherwise both
-        # die (a TIE).
+        # die (a TIE). An Aura NEVER nullifies this: it covers Body contact
+        # only (spec: Power-up).
         passed_through = False
         if new_heads[0] == new_heads[1]:
             if on_grass(new_heads[0]):
@@ -197,21 +239,23 @@ class Match:
 
         # 4. Body: a Head entering the opposing Snake's post-move Body
         # (neck included) dies — unless the collision cell is grass, or the
-        # Head is passing through a head-on/swap event. Own-Body passage is
-        # never lethal, so only cross-Snakes are checked.
+        # touching Snake's Aura is active (grass and Aura stack: either
+        # nullification suffices). Own-Body passage is never lethal, so only
+        # cross-Snakes are checked.
         if not passed_through:
             for index, other in enumerate((1, 0)):
                 if (
                     not died[index]
                     and not on_grass(new_heads[index])
+                    and not aura_active[index]
                     and new_heads[index] in candidates[other].segments[1:]
                 ):
                     died[index] = True
 
         if any(died):
-            # Death before growth/respawn: the world freezes at its
-            # pre-tick positions. Both dead -> TIE; one dead -> the other
-            # Player wins.
+            # Death before growth/respawn/Power-up updates: the world
+            # freezes at its pre-tick positions. Both dead -> TIE; one dead
+            # -> the other Player wins.
             if died[0] and died[1]:
                 self.status = MatchStatus.TIE
             else:
@@ -229,3 +273,27 @@ class Match:
                 cell for snake in self.snakes for cell in snake.segments
             )
             self.fruit = Fruit.spawn(self.rng, self.arena, occupied)
+
+        # Power-up state updates (only reached when the Match continues):
+        # eating clears it, the lifetime counts down, Auras tick down (the
+        # eater's Aura arms at full duration), and a fresh Power-up rolls
+        # while the Arena holds none.
+        if powerup_eaten >= 0:
+            self.powerup = None
+            self.powerup_ticks = 0
+        elif self.powerup is not None:
+            self.powerup_ticks -= 1
+            if self.powerup_ticks <= 0:
+                self.powerup = None
+        self.aura_ticks = tuple(
+            POWERUP_EFFECT_TICKS if index == powerup_eaten else max(0, ticks - 1)
+            for index, ticks in enumerate(self.aura_ticks)
+        )
+        if self.powerup is None and self.rng.random() < POWERUP_SPAWN_CHANCE:
+            occupied = frozenset(
+                cell for snake in self.snakes for cell in snake.segments
+            ) | {self.fruit.cell}
+            empty = [cell for cell in self.arena.cells() if cell not in occupied]
+            if empty:
+                self.powerup = self.rng.choice(empty)
+                self.powerup_ticks = POWERUP_LIFETIME_TICKS

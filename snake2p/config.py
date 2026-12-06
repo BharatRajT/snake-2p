@@ -17,3 +17,15 @@ FRAMES_PER_SECOND = 60
 # plus a HUD strip along the bottom.
 WINDOW_WIDTH = 1100
 WINDOW_HEIGHT = 700
+
+# Power-up — the rare consumable granting temporary opposing-Body passage
+# (GLOSSARY: Power-up, Aura). POWERUP_SPAWN_CHANCE is rolled per tick while
+# no Power-up is present: 0.2% at 8 ticks/sec works out to roughly one
+# appearance per minute of emptiness. Durations are converted to ticks at
+# import time, so every Power-up timer lives in the tick domain — and
+# freezes for free whenever the game stops pumping ticks (pause).
+POWERUP_SPAWN_CHANCE = 0.002
+POWERUP_LIFETIME_SECONDS = 10  # vanishes if uneaten
+POWERUP_EFFECT_SECONDS = 10    # Aura duration
+POWERUP_LIFETIME_TICKS = POWERUP_LIFETIME_SECONDS * TICKS_PER_SECOND
+POWERUP_EFFECT_TICKS = POWERUP_EFFECT_SECONDS * TICKS_PER_SECOND

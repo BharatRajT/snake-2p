@@ -4,11 +4,12 @@ Every screen of the flow (spec: Screens & flow) is rendered here, flat and
 code-drawn on a dark background: the Menu, the name-entry screen, the Match
 (with its result overlay), and the pause overlay. Player Names live in the
 presentation layer (App) and are passed in for the result overlay; the HUD
-keeps its P1/P2 labels until ticket 08 adds names there. Shapes, colors,
-particles and the disintegration are refined by ticket 08; the Power-up
-arrives with ticket 06.
+keeps its P1/P2 labels until ticket 08 adds names there. The Power-up star
+and the Aura glow (ticket 06) are drawn here too. Shapes, colors, particles
+and the disintegration are refined by ticket 08.
 """
 
+import math
 from collections.abc import Sequence
 
 import pygame
@@ -30,6 +31,11 @@ SNAKE_COLORS: dict[int, dict[str, tuple[int, int, int]]] = {
 FRUIT_COLOR = (235, 82, 82)
 # Grass Patches: translucent green over the Arena floor (spec: Presentation).
 GRASS_COLOR = (86, 168, 74, 70)
+# Power-up: a pulsing white-gold star, distinct from every Fruit color and
+# both Snake colors (spec: Presentation); the Aura is a pulsing halo in the
+# owning Snake's own color.
+POWERUP_STAR_COLOR = (255, 214, 102)
+AURA_GLOW_ALPHA = 96
 HUD_TEXT_COLOR = (188, 196, 210)
 OVERLAY_DIM_COLOR = (8, 10, 14, 150)
 OVERLAY_TEXT_COLOR = (236, 240, 248)
@@ -41,6 +47,10 @@ MENU_OPTIONS: tuple[str, str] = ("Start", "Quit")
 #: The pause overlay's two options (spec: Pause).
 PAUSE_OPTIONS: tuple[str, str] = ("Resume", "Quit to menu")
 
+#: Period of the star/aura pulse in milliseconds. Wall-clock driven so the
+#: glow breathes smoothly at any tick rate.
+PULSE_PERIOD_MS = 900
+
 
 class Renderer:
     """Flat, code-drawn rendering of the Match (spec: Presentation).
@@ -48,11 +58,12 @@ class Renderer:
     Draws the two dueling Snakes (Player 1 lime green, Player 2 cyan) as flat
     squares with brighter Heads, Grass Patches as translucent green overlays
     on the Arena floor (under the Fruit and Snakes), the Fruit as a flat
-    circle, the HUD strip showing both lengths, a result overlay for a
-    finished Match (the winning Player Name — or TIE! — with final lengths),
-    and the Menu, name-entry and pause screens. Shapes, colors, particles and
-    the disintegration are refined by ticket 08; the Power-up arrives with
-    ticket 06.
+    circle, the Power-up as a pulsing white-gold star, Auras as pulsing
+    own-color halos under their Snakes, the HUD strip showing both lengths,
+    a result overlay for a finished Match (the winning Player Name — or TIE!
+    — with final lengths), and the Menu, name-entry and pause screens.
+    Shapes, colors, particles and the disintegration are refined by ticket
+    08.
     """
 
     def __init__(self, surface: pygame.Surface) -> None:
@@ -61,6 +72,7 @@ class Renderer:
         self._hud_font = pygame.font.Font(None, 30)
         self._overlay_font = pygame.font.Font(None, 46)
         self._grass_layer: pygame.Surface | None = None
+        self._aura_layer: pygame.Surface | None = None
         self._field_font = pygame.font.Font(None, 36)
 
     # -- Match ---------------------------------------------------------------
@@ -90,7 +102,9 @@ class Renderer:
             )
 
         self._draw_grass(match, origin_x, origin_y, arena_width, arena_height)
+        self._draw_auras(match, origin_x, origin_y, arena_width, arena_height)
         self._draw_fruit(match, origin_x, origin_y)
+        self._draw_powerup(match, origin_x, origin_y)
         for index, snake in enumerate(match.snakes):
             self._draw_snake(snake, index, origin_x, origin_y)
         self._draw_hud(match, origin_x, arena_height)
@@ -131,6 +145,49 @@ class Renderer:
             )
         self._surface.blit(self._grass_layer, (origin_x, origin_y))
 
+    def _draw_auras(
+        self,
+        match: Match,
+        origin_x: int,
+        origin_y: int,
+        arena_width: int,
+        arena_height: int,
+    ) -> None:
+        """Pulsing own-color halos around every snake holding an Aura.
+
+        Drawn on a cached SRCALPHA layer under the Snakes (and the Fruit);
+        the wall-clock pulse keeps the glow breathing at any tick rate.
+        Ticket 08 polishes the effect.
+        """
+        if not any(match.aura_ticks):
+            return
+        if (
+            self._aura_layer is None
+            or self._aura_layer.get_size() != (arena_width, arena_height)
+        ):
+            self._aura_layer = pygame.Surface(
+                (arena_width, arena_height), pygame.SRCALPHA
+            )
+        self._aura_layer.fill((0, 0, 0, 0))
+        phase = (pygame.time.get_ticks() % PULSE_PERIOD_MS) / PULSE_PERIOD_MS
+        alpha = int(AURA_GLOW_ALPHA * (0.65 + 0.35 * math.sin(math.tau * phase)))
+        for index, snake in enumerate(match.snakes):
+            if match.aura_ticks[index] <= 0:
+                continue
+            color = SNAKE_COLORS[index]["head"]
+            for segment in snake.segments:
+                column, row = segment
+                pygame.draw.circle(
+                    self._aura_layer,
+                    (*color, alpha),
+                    (
+                        column * CELL_SIZE + CELL_SIZE // 2,
+                        row * CELL_SIZE + CELL_SIZE // 2,
+                    ),
+                    CELL_SIZE // 2 + 2,
+                )
+        self._surface.blit(self._aura_layer, (origin_x, origin_y))
+
     def _draw_snake(self, snake: Snake, index: int, origin_x: int, origin_y: int) -> None:
         colors = SNAKE_COLORS[index]
         for segment in snake.segments[1:]:
@@ -152,6 +209,28 @@ class Renderer:
             origin_y + row * CELL_SIZE + CELL_SIZE // 2,
         )
         pygame.draw.circle(self._surface, FRUIT_COLOR, center, CELL_SIZE // 2 - 1)
+
+    def _draw_powerup(self, match: Match, origin_x: int, origin_y: int) -> None:
+        """The Power-up: a pulsing white-gold five-point star (ticket 06).
+
+        Distinct from every Fruit color and both Snake colors; ticket 08
+        polishes the shape and glow.
+        """
+        if match.powerup is None:
+            return
+        column, row = match.powerup
+        center = (
+            origin_x + column * CELL_SIZE + CELL_SIZE // 2,
+            origin_y + row * CELL_SIZE + CELL_SIZE // 2,
+        )
+        phase = (pygame.time.get_ticks() % PULSE_PERIOD_MS) / PULSE_PERIOD_MS
+        scale = 0.85 + 0.2 * math.sin(math.tau * phase)
+        outer = (CELL_SIZE / 2 + 2) * scale
+        pygame.draw.polygon(
+            self._surface,
+            POWERUP_STAR_COLOR,
+            _star_points(center, outer, outer * 0.45),
+        )
 
     def _draw_hud(self, match: Match, origin_x: int, arena_height: int) -> None:
         text = self._hud_font.render(self._lengths_text(match), True, HUD_TEXT_COLOR)
@@ -312,3 +391,20 @@ def _named_lengths_text(match: Match, player_names: Sequence[str]) -> str:
         f"{player_names[index]} length: {snake.length}"
         for index, snake in enumerate(match.snakes)
     )
+
+
+def _star_points(
+    center: tuple[int, int], outer: float, inner: float, spikes: int = 5
+) -> list[tuple[int, int]]:
+    """The vertices of an n-pointed star, first point up."""
+    points: list[tuple[int, int]] = []
+    for i in range(spikes * 2):
+        radius = outer if i % 2 == 0 else inner
+        angle = math.pi / spikes * i - math.pi / 2
+        points.append(
+            (
+                int(center[0] + radius * math.cos(angle)),
+                int(center[1] + radius * math.sin(angle)),
+            )
+        )
+    return points

@@ -20,6 +20,8 @@ import pygame
 from snake2p.config import (
     ARENA_ROWS,
     FRAMES_PER_SECOND,
+    POWERUP_EFFECT_TICKS,
+    POWERUP_LIFETIME_TICKS,
     TICKS_PER_SECOND,
     WINDOW_HEIGHT,
     WINDOW_WIDTH,
@@ -140,6 +142,16 @@ def _patch_components(grass: frozenset[Cell]) -> list[set[Cell]]:
                     stack.append(neighbour)
         components.append(component)
     return components
+
+
+class _SmokeForcedRng(random.Random):
+    """A Random whose random() always returns 0.0, so the Power-up spawn
+    roll always succeeds. Every other rng path the game uses (choice,
+    randint, randrange, shuffle) draws from getrandbits and never calls
+    random(), so only the spawn roll is forced."""
+
+    def random(self) -> float:
+        return 0.0
 
 
 class App:
@@ -369,16 +381,18 @@ class App:
     # -- Headless smoke run ------------------------------------------------------------------
 
     def _run_smoke(self, renderer: Renderer, clock: pygame.time.Clock) -> None:
-        """Scripted headless check of the duel, the screen flow, and the
-        grass patches (AGENTS.md seam).
+        """Scripted headless check of the duel, the screen flow, the grass
+        patches, and the Power-up (AGENTS.md seam).
 
         Phases: two-Snake steering, wall death -> opponent wins, a fresh
         Match, body-touch -> win, head-on -> TIE, head-swap -> TIE, then the
         screen flow — Menu -> name entry -> Match, the pause freeze, quit to
-        menu, result -> menu, and a second playthrough — and finally the
-        grass checks: generation, body passage, head-on passage, swap
-        passage, and wall-vs-grass. Each phase prints a checkpoint; a failed
-        assertion crashes the run (non-zero exit).
+        menu, result -> menu, and a second playthrough — then the grass
+        checks: generation, body passage, head-on passage, swap passage, and
+        wall-vs-grass — and finally the Power-up checks: spawn, lifetime,
+        eating, aura body passage, aura head-on tie, aura wall death, aura
+        expiry, and star/aura rendering. Each phase prints a checkpoint; a
+        failed assertion crashes the run (non-zero exit).
         """
         # Deterministic source for every Match started through the flow.
         self._rng = random.Random(SMOKE_SEED)
@@ -712,6 +726,139 @@ class App:
         pygame.display.flip()
         print("snake2p smoke: wall-vs-grass OK (PLAYER_2_WINS)")
 
+        # Phase 17 — power-up spawn: with the spawn roll forced, one tick
+        # places the Power-up on a uniformly random empty cell (grass cells
+        # are valid; snake cells and the Fruit's cell are excluded).
+        self._match = Match(
+            arena=Arena(),
+            snakes=[
+                Snake.at_start(10, 10, Direction.RIGHT),
+                Snake.at_start(80, 40, Direction.LEFT),
+            ],
+            fruit=Fruit(cell=(45, 26)),
+            rng=_SmokeForcedRng(),
+            pending_directions=[None, None],
+        )
+        self._match.tick()
+        assert self._match.powerup is not None
+        assert self._match.powerup_ticks == POWERUP_LIFETIME_TICKS
+        occupied = {
+            cell for snake in self._match.snakes for cell in snake.segments
+        } | {(45, 26)}
+        assert self._match.powerup not in occupied
+        renderer.draw(self._match, self._player_names)
+        pygame.display.flip()
+        print("snake2p smoke: power-up spawn OK (empty-cell placement)")
+
+        # Phase 18 — power-up lifetime: an uneaten Power-up vanishes when
+        # its countdown reaches zero.
+        self._match = self._scenario(
+            [
+                Snake.at_start(10, 10, Direction.RIGHT),
+                Snake.at_start(80, 40, Direction.LEFT),
+            ],
+            (45, 26),
+            powerup=(60, 15),
+            powerup_ticks=1,
+        )
+        self._match.tick()
+        assert self._match.powerup is None
+        print("snake2p smoke: power-up lifetime OK (vanishes uneaten)")
+
+        # Phase 19 — eating: a Head landing on the Power-up consumes it —
+        # the Aura arms at full duration, the Power-up clears, and the eater
+        # does NOT grow (only Fruit grows).
+        self._match = self._scenario(
+            [
+                Snake.at_start(10, 10, Direction.RIGHT),
+                Snake.at_start(80, 40, Direction.LEFT),
+            ],
+            (45, 26),
+            powerup=(11, 10),
+            powerup_ticks=POWERUP_LIFETIME_TICKS,
+        )
+        self._match.tick()
+        assert self._match.powerup is None
+        assert self._match.aura_ticks == (POWERUP_EFFECT_TICKS, 0)
+        assert self._match.snakes[0].length == START_LENGTH
+        print("snake2p smoke: power-up eat OK (aura armed, no growth)")
+
+        # Phase 20 — aura body passage: the phase-4 geometry (body touch
+        # loses) with an active Aura — the touch is nullified.
+        self._match = self._scenario(
+            [
+                Snake.at_start(21, 9, Direction.DOWN),
+                Snake.at_start(20, 10, Direction.LEFT),
+            ],
+            (5, 5),
+            aura_ticks=(POWERUP_EFFECT_TICKS, 0),
+        )
+        self._match.tick()
+        assert self._match.status is MatchStatus.RUNNING
+        assert self._match.snakes[0].head == (21, 10)
+        renderer.draw(self._match, self._player_names)
+        pygame.display.flip()
+        print("snake2p smoke: aura body passage OK (RUNNING)")
+
+        # Phase 21 — head-on mid-aura: the Aura nullifies Body contact
+        # ONLY — Heads meeting in the same cell still tie.
+        self._match = self._scenario(
+            [
+                Snake.at_start(10, 10, Direction.RIGHT),
+                Snake.at_start(12, 10, Direction.LEFT),
+            ],
+            (50, 40),
+            aura_ticks=(POWERUP_EFFECT_TICKS, POWERUP_EFFECT_TICKS),
+        )
+        self._match.tick()
+        assert self._match.status is MatchStatus.TIE
+        print("snake2p smoke: aura head-on tie OK (TIE)")
+
+        # Phase 22 — wall mid-aura: walls still kill while an Aura is
+        # active (Player 1 hugging the left Wall with a full Aura).
+        self._match = self._scenario(
+            [
+                Snake.at_start(0, 10, Direction.LEFT),
+                Snake.at_start(50, 40, Direction.RIGHT),
+            ],
+            (45, 26),
+            aura_ticks=(POWERUP_EFFECT_TICKS, 0),
+        )
+        self._match.tick()
+        assert self._match.status is MatchStatus.PLAYER_2_WINS
+        print("snake2p smoke: aura wall death OK (PLAYER_2_WINS)")
+
+        # Phase 23 — aura expiry: a one-tick Aura protects its last tick and
+        # is gone the next; countdowns are independent per snake.
+        self._match = self._scenario(
+            [
+                Snake.at_start(21, 9, Direction.DOWN),
+                Snake.at_start(20, 10, Direction.LEFT),
+            ],
+            (5, 5),
+            aura_ticks=(1, 7),
+        )
+        self._match.tick()
+        assert self._match.status is MatchStatus.RUNNING
+        assert self._match.aura_ticks == (0, 6)
+        print("snake2p smoke: aura expiry OK (protected last tick, then gone)")
+
+        # Phase 24 — star and aura render: one frame with a Power-up in the
+        # Arena and both Snakes aura'd; drawing must not crash.
+        self._match = self._scenario(
+            [
+                Snake.at_start(10, 10, Direction.RIGHT),
+                Snake.at_start(80, 40, Direction.LEFT),
+            ],
+            (45, 26),
+            powerup=(60, 15),
+            powerup_ticks=POWERUP_LIFETIME_TICKS,
+            aura_ticks=(POWERUP_EFFECT_TICKS, POWERUP_EFFECT_TICKS),
+        )
+        renderer.draw(self._match, self._player_names)
+        pygame.display.flip()
+        print("snake2p smoke: power-up star + aura render OK")
+
     def _smoke_frames(
         self, renderer: Renderer, clock: pygame.time.Clock, count: int
     ) -> None:
@@ -728,6 +875,9 @@ class App:
         snakes: list[Snake],
         fruit_cell: tuple[int, int],
         grass: frozenset[Cell] = frozenset(),
+        powerup: Cell | None = None,
+        powerup_ticks: int = 0,
+        aura_ticks: tuple[int, int] = (0, 0),
     ) -> Match:
         """A hand-built Match for a deterministic collision scenario.
 
@@ -741,4 +891,7 @@ class App:
             rng=random.Random(SMOKE_SEED),
             pending_directions=[None] * len(snakes),
             grass=grass,
+            powerup=powerup,
+            powerup_ticks=powerup_ticks,
+            aura_ticks=aura_ticks,
         )

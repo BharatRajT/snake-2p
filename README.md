@@ -30,6 +30,11 @@ ever written to disk.
   steer Player 2's (cyan). 180° reversals are ignored. Translucent Grass
   Patches scatter across the Arena each Match: snake-vs-snake contact on a
   grass cell passes through without ending the Match.
+- **Power-up** — a pulsing white-gold star appears at random (roughly once a
+  minute; it vanishes after 10 seconds if uneaten). Eating it lets your Snake
+  pass through the opposing Body for 10 seconds under a glowing own-color
+  Aura. The Aura nullifies body contact only — head-on still ties and walls
+  still kill.
 - **Pause** — Esc during a Match opens a pause overlay (Resume / Quit to
   menu, Up/Down + Enter; Esc also resumes). Everything freezes while paused:
   no ticks, no steering. Quit to menu abandons the Match.
@@ -52,9 +57,11 @@ uv run snake-2p --smoke
 `--smoke` runs a scripted headless check — the duel (two-Snake steering, wall
 death, fresh Match, body-touch win, head-on tie, head-swap tie), the full
 screen flow (Menu → name entry → Match, the pause freeze, quit to menu,
-result → menu, and a second playthrough), and the grass checks (patch
-generation, body/head-on/swap passage on grass, and wall-vs-grass) —
-rendering every frame, then exits with code 0. No crash and no failed
+result → menu, and a second playthrough), the grass checks (patch generation,
+body/head-on/swap passage on grass, and wall-vs-grass), and the Power-up
+checks (spawn, lifetime, eating, aura body passage, aura head-on tie, aura
+wall death, aura expiry, and star/aura rendering) — rendering every frame,
+then exits with code 0. No crash and no failed
 assertion means the check passed.
 
 ## Layout
