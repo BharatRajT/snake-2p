@@ -44,6 +44,15 @@ ever written to disk.
 
 Equivalent invocation: `uv run python -m snake2p`.
 
+## Audio
+
+Every sound is procedurally synthesized at run time — the repo contains
+zero audio asset files. The set: menu move/select, Player Name confirm,
+eat, Power-up sparkle, death, win jingle, and tie tone. `snake2p/audio/synth.py`
+(pure stdlib) generates them as 16-bit mono WAVs; `snake2p/presentation/sfx.py`
+plays them through `pygame.mixer` and degrades to silence when no audio
+device exists.
+
 ## Headless launch check
 
 Every ticket is verified by a headless launch (dummy SDL drivers, no window):

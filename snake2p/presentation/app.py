@@ -12,11 +12,15 @@ result overlay — the logic layer stays pygame-free and name-agnostic.
 Nothing is persisted: every launch begins at the Menu with fresh defaults.
 """
 
+import io
 import random
+import wave
 from enum import Enum, auto
+from pathlib import Path
 
 import pygame
 
+from snake2p.audio import synth
 from snake2p.config import (
     ARENA_ROWS,
     FRAMES_PER_SECOND,
@@ -35,6 +39,7 @@ from snake2p.presentation.renderer import (
     _named_lengths_text,
     _result_title,
 )
+from snake2p.presentation.sfx import SfxPlayer
 
 # Bounded number of Match ticks for the headless smoke run (--smoke).
 SMOKE_TICKS = 16
@@ -154,6 +159,24 @@ class _SmokeForcedRng(random.Random):
         return 0.0
 
 
+class _RecordingSfx:
+    """Smoke-only SfxPlayer stand-in that records play() calls.
+
+    Mirrors the SfxPlayer surface App uses (init/play/enabled) so the
+    trigger wiring can be verified without a mixer.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.enabled = True
+
+    def init(self) -> bool:
+        return True
+
+    def play(self, name: str) -> None:
+        self.calls.append(name)
+
+
 class App:
     """Runs one launch of Snake 2P: window, screen flow, tick pump.
 
@@ -165,12 +188,22 @@ class App:
     loop and the headless smoke run drive the same screens through it.
     """
 
-    def __init__(self, smoke: bool = False, rng: random.Random | None = None) -> None:
+    def __init__(
+        self,
+        smoke: bool = False,
+        rng: random.Random | None = None,
+        sfx: SfxPlayer | _RecordingSfx | None = None,
+    ) -> None:
         self._smoke = smoke
         # Optional deterministic source for Matches started through the
         # screen flow; the smoke run seeds it, live launches use fresh
         # randomness.
         self._rng = rng
+        # Sound: real synthesized SFX by default; the smoke run injects a
+        # recorder to verify trigger wiring without a mixer.
+        self._sfx = sfx if sfx is not None else SfxPlayer()
+        # Diff baseline for match-event audio detection (ticket 07).
+        self._audio_state: tuple | None = None
         self._screen = Screen.MENU
         self._menu_selection = 0
         self._player_names = list(DEFAULT_PLAYER_NAMES)
@@ -182,6 +215,9 @@ class App:
 
     def run(self) -> int:
         pygame.init()
+        # Synthesized SFX; degrades to silence when no audio device exists
+        # (headless launches use the dummy driver, which does work).
+        self._sfx.init()
         # Fixed-size window: RESIZABLE is deliberately not set (spec: Window).
         screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT))
         pygame.display.set_caption("Snake 2P")
@@ -239,7 +275,8 @@ class App:
             self._tick_accumulator -= TICK_INTERVAL
 
     def _update(self) -> None:
-        """Per-frame screen transitions and result-grace accounting."""
+        """Per-frame screen transitions, audio diffing, and result grace."""
+        self._play_match_audio()
         if self._screen is Screen.MATCH:
             if (
                 self._match is not None
@@ -262,6 +299,45 @@ class App:
             renderer.draw(self._match, self._player_names)
             if self._screen is Screen.PAUSED:
                 renderer.draw_pause(self._pause_selection)
+
+    # -- Match audio -------------------------------------------------------------------
+
+    def _audio_snapshot(self) -> tuple | None:
+        """The diffable event surface of the current Match (ticket 07)."""
+        if self._match is None:
+            return None
+        return (
+            self._match.fruit.cell,
+            self._match.powerup,
+            self._match.status,
+            self._match.aura_ticks,
+        )
+
+    def _play_match_audio(self) -> None:
+        """Fire SFX for Match events detected by state diffing.
+
+        A dedicated per-frame method (called from _update) so event
+        detection survives screen-flow restructuring: the Fruit's cell
+        changed → eat; the Power-up cleared while an Aura armed → sparkle
+        (a silent vanish fires nothing); RUNNING → terminal → death plus
+        the win jingle or the tie tone.
+        """
+        after = self._audio_snapshot()
+        before = self._audio_state
+        self._audio_state = after
+        if before is None or after is None:
+            return
+        if before[0] != after[0]:
+            self._sfx.play("eat")
+        if (
+            before[1] is not None
+            and after[1] is None
+            and any(a > b for a, b in zip(after[3], before[3]))
+        ):
+            self._sfx.play("sparkle")
+        if before[2] is MatchStatus.RUNNING and after[2] is not MatchStatus.RUNNING:
+            self._sfx.play("death")
+            self._sfx.play("tie" if after[2] is MatchStatus.TIE else "win")
 
     # -- Key handling ----------------------------------------------------------------
 
@@ -286,7 +362,9 @@ class App:
     def _handle_menu_key(self, key: int) -> bool:
         if key in NAVIGATION_KEYS:
             self._menu_selection = 1 - self._menu_selection
+            self._sfx.play("move")
         elif key in CONFIRM_KEYS:
+            self._sfx.play("select")
             if self._menu_selection == 0:
                 self._open_name_entry()
             else:
@@ -301,6 +379,7 @@ class App:
         elif key == pygame.K_TAB or key in NAVIGATION_KEYS:
             self._name_field = 1 - self._name_field
         elif key in CONFIRM_KEYS:
+            self._sfx.play("confirm")
             if self._name_field == 0:
                 self._name_field = 1
             else:
@@ -363,6 +442,7 @@ class App:
         self._match = Match.new(rng=self._rng)
         self._match_over_age = 0
         self._tick_accumulator = 0.0
+        self._audio_state = self._audio_snapshot()  # baseline: no phantom events
         self._screen = Screen.MATCH
 
     def _resume_match(self) -> None:
@@ -375,6 +455,7 @@ class App:
         self._match = None
         self._match_over_age = 0
         self._tick_accumulator = 0.0
+        self._audio_state = None
         self._menu_selection = 0
         self._screen = Screen.MENU
 
@@ -858,6 +939,137 @@ class App:
         renderer.draw(self._match, self._player_names)
         pygame.display.flip()
         print("snake2p smoke: power-up star + aura render OK")
+
+        # Phase 25 — synthesis: every sound of the set is produced as a
+        # valid 16-bit mono WAV at the synthesis rate, and no two are
+        # identical (spec: Audio — procedural, no asset files).
+        built = synth.build_all()
+        assert set(built) == set(synth.SOUND_NAMES)
+        for name, wav_bytes in built.items():
+            assert wav_bytes, f"{name} synthesized empty"
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+                assert wav_file.getnchannels() == 1
+                assert wav_file.getsampwidth() == 2
+                assert wav_file.getframerate() == synth.SAMPLE_RATE
+                assert wav_file.getnframes() > 0
+        assert len(set(built.values())) == len(built)
+        print(f"snake2p smoke: synthesis OK ({len(built)} sounds, no assets)")
+
+        # Phase 26 — headless mixer: init + preload + the playback path
+        # run under the dummy SDL audio driver without crashing.
+        player = SfxPlayer()
+        assert player.init() is True
+        for name in synth.SOUND_NAMES:
+            player.play(name)
+        assert player.enabled
+        pygame.mixer.stop()
+        print("snake2p smoke: headless mixer OK (init + playback path)")
+
+        # Phase 27 — trigger wiring: menu/name sounds fire from the key
+        # handlers, and match events fire from the state diffing.
+        recorder = _RecordingSfx()
+        flow_app = App(sfx=recorder)  # no window: keys + diffing only
+        flow_app._handle_key(pygame.K_DOWN)
+        assert recorder.calls == ["move"]
+        flow_app._handle_key(pygame.K_UP)  # back to Start (K_DOWN moved to Quit)
+        flow_app._handle_key(pygame.K_RETURN)
+        assert recorder.calls[-1] == "select"  # now on name entry
+        assert flow_app._screen is Screen.NAME_ENTRY
+        flow_app._handle_key(pygame.K_RETURN)
+        assert recorder.calls[-1] == "confirm"  # first field confirmed
+        flow_app._handle_key(pygame.K_RETURN)
+        assert recorder.calls[-1] == "confirm"  # Match started
+        assert flow_app._screen is Screen.MATCH
+
+        # Eat: the Fruit sits directly ahead of Player 1's Head.
+        flow_app._match = flow_app._scenario(
+            [
+                Snake.at_start(10, 10, Direction.RIGHT),
+                Snake.at_start(80, 40, Direction.LEFT),
+            ],
+            (11, 10),
+        )
+        flow_app._audio_state = flow_app._audio_snapshot()
+        flow_app._match.tick()
+        flow_app._play_match_audio()
+        assert "eat" in recorder.calls
+
+        # Sparkle: the Power-up sits directly ahead and the Aura arms —
+        # while a silent vanish fires nothing.
+        flow_app._match = flow_app._scenario(
+            [
+                Snake.at_start(10, 10, Direction.RIGHT),
+                Snake.at_start(80, 40, Direction.LEFT),
+            ],
+            (45, 26),
+            powerup=(11, 10),
+            powerup_ticks=POWERUP_LIFETIME_TICKS,
+        )
+        flow_app._audio_state = flow_app._audio_snapshot()
+        flow_app._match.tick()
+        flow_app._play_match_audio()
+        assert recorder.calls[-1] == "sparkle"
+
+        sparkle_count = recorder.calls.count("sparkle")
+        flow_app._match = flow_app._scenario(
+            [
+                Snake.at_start(10, 10, Direction.RIGHT),
+                Snake.at_start(80, 40, Direction.LEFT),
+            ],
+            (45, 26),
+            powerup=(60, 15),
+            powerup_ticks=1,
+        )
+        flow_app._audio_state = flow_app._audio_snapshot()
+        flow_app._match.tick()
+        flow_app._play_match_audio()
+        assert recorder.calls.count("sparkle") == sparkle_count
+
+        # Death + win: Player 1 steps into the left Wall.
+        flow_app._match = flow_app._scenario(
+            [
+                Snake.at_start(0, 10, Direction.LEFT),
+                Snake.at_start(50, 40, Direction.RIGHT),
+            ],
+            (45, 26),
+        )
+        flow_app._audio_state = flow_app._audio_snapshot()
+        flow_app._match.tick()
+        flow_app._play_match_audio()
+        assert recorder.calls[-2:] == ["death", "win"]
+
+        # Death + tie: head-on collision.
+        flow_app._match = flow_app._scenario(
+            [
+                Snake.at_start(10, 10, Direction.RIGHT),
+                Snake.at_start(12, 10, Direction.LEFT),
+            ],
+            (50, 40),
+        )
+        flow_app._audio_state = flow_app._audio_snapshot()
+        flow_app._match.tick()
+        flow_app._play_match_audio()
+        assert recorder.calls[-2:] == ["death", "tie"]
+        print(
+            "snake2p smoke: audio triggers OK "
+            "(menu, names, eat, sparkle, death, win, tie)"
+        )
+
+        # Phase 28 — no audio asset files anywhere in the repo: every
+        # sound is synthesized (ticket 07 criterion).
+        repo_root = Path(__file__).resolve().parents[2]
+        audio_extensions = {
+            ".wav", ".mp3", ".ogg", ".mod", ".it", ".xm", ".flac", ".aiff",
+        }
+        offenders = [
+            path
+            for path in repo_root.rglob("*")
+            if path.suffix.lower() in audio_extensions
+            and ".git" not in path.parts
+            and ".venv" not in path.parts
+        ]
+        assert not offenders, f"audio asset files found: {offenders}"
+        print("snake2p smoke: no-asset check OK (repo holds zero audio files)")
 
     def _smoke_frames(
         self, renderer: Renderer, clock: pygame.time.Clock, count: int
