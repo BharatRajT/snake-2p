@@ -3,9 +3,23 @@
 One round of play (GLOSSARY: Match). The presentation layer pumps tick() at
 TICKS_PER_SECOND; everything a Match needs to advance lives here, pygame-free.
 
-Tick model (spec: Implementation Decisions): one global tick at ~8 cells/sec;
-all Snakes move and all outcomes resolve simultaneously per tick. Death
-outcomes resolve before growth/respawn within the same tick.
+Two Snakes duel (spec: Two-player duel): index 0 is Player 1, index 1 is
+Player 2. Tick model (spec: Implementation Decisions): one global tick at
+~8 cells/sec; both Snakes move and all outcomes resolve simultaneously per
+tick. Death outcomes resolve before growth/respawn: when a Match ends, the
+world freezes at its pre-tick positions.
+
+Simultaneous resolution (spec: Collisions & outcomes), in order:
+1. Walls — a Head whose next cell leaves the grid dies.
+2. Head-on — both Heads entering the same cell die (a TIE).
+3. Swap — Heads exchanging cells die (a TIE); it counts as head-on.
+4. Body — a Head entering a cell of the opposing Snake's post-move Body
+   (its neck included) dies; the opposing Snake wins. A Head entering the
+   cell the opposing tail vacates this tick survives when the opponent did
+   not eat (the cell is empty at tick end); if the opponent ate, the grown
+   tail still occupies it and the touch is lethal.
+A Head passing through its own Body is never lethal. If both Snakes die in
+the same tick by any combination of causes, the Match is a TIE.
 """
 
 import random
@@ -16,9 +30,9 @@ from snake2p.logic.arena import Arena, Cell
 from snake2p.logic.fruit import Fruit
 from snake2p.logic.snake import Direction, Snake
 
-#: Column of the single Snake's starting Head; the Snake starts on its own
-#: side facing across the Arena (spec: Arena & start). The row is the
-#: vertical middle. Ticket 03 adds the second Snake on the mirrored side.
+#: Column of Player 1's starting Head; Player 2 mirrors it on the right
+#: side. Both Snakes start on their own side facing across the Arena
+#: (spec: Arena & start). The row is the vertical middle.
 START_COLUMN = 3
 
 
@@ -28,19 +42,26 @@ class MatchStatus(Enum):
     RUNNING = auto()
     """Play is live: every tick moves the Snakes and resolves outcomes."""
 
-    GAME_OVER = auto()
-    """The run has ended (a Head touched a Wall); the world is frozen until
-    the presentation layer starts a fresh Match on a keypress."""
+    PLAYER_1_WINS = auto()
+    """Player 2's Snake died (Wall or opposing Body); the world is frozen."""
+
+    PLAYER_2_WINS = auto()
+    """Player 1's Snake died (Wall or opposing Body); the world is frozen."""
+
+    TIE = auto()
+    """Both Snakes died in the same tick (head-on, swap, or any other
+    combination of causes); the world is frozen. No Player wins."""
 
 
 @dataclass
 class Match:
     """One round of play.
 
-    Owns the Arena, the per-Player Snakes (index 0 is Player 1), the single
-    Fruit, and the Match status. ``tick()`` advances everything by one tick;
-    ``steer()`` queues a heading for the next tick. State is only ever
-    mutated through these two methods and the ``new()`` factory.
+    Owns the Arena, the two dueling Snakes (index 0 is Player 1, index 1 is
+    Player 2), the single Fruit, and the Match status. ``tick()`` advances
+    everything by one tick; ``steer()`` queues a heading for the next tick.
+    State is only ever mutated through these two methods and the ``new()``
+    factory.
     """
 
     arena: Arena
@@ -53,21 +74,27 @@ class Match:
 
     @classmethod
     def new(cls, rng: random.Random | None = None) -> "Match":
-        """Start a fresh Match: one Snake at length 3 on the left, facing right.
+        """Start a fresh Match: two Snakes at length 3 on opposing sides,
+        facing each other (P1 left facing right, P2 right facing left).
 
         ``rng`` may be injected for deterministic runs (headless checks);
         by default a fresh random source is used.
         """
         arena = Arena()
         rng = rng if rng is not None else random.Random()
-        snakes = [Snake.at_start(START_COLUMN, arena.rows // 2, Direction.RIGHT)]
-        occupied = frozenset(cell for snake in snakes for cell in snake.segments)
+        row = arena.rows // 2
+        snakes = [
+            Snake.at_start(START_COLUMN, row, Direction.RIGHT),
+            Snake.at_start(arena.columns - 1 - START_COLUMN, row, Direction.LEFT),
+        ]
         return cls(
             arena=arena,
             snakes=snakes,
-            fruit=Fruit.spawn(rng, arena, occupied),
+            fruit=Fruit.spawn(
+                rng, arena, frozenset(cell for snake in snakes for cell in snake.segments)
+            ),
             rng=rng,
-            pending_directions=[None],
+            pending_directions=[None, None],
         )
 
     def steer(self, player: int, direction: Direction) -> None:
@@ -89,8 +116,8 @@ class Match:
     def tick(self) -> None:
         """Advance the Match by one tick (~1/8 s of play at 8 ticks/sec).
 
-        A frozen Match (GAME_OVER) does nothing: the world stops until a
-        fresh Match replaces it.
+        A finished Match does nothing: the world stops until a fresh Match
+        replaces it.
         """
         if self.status is not MatchStatus.RUNNING:
             return
@@ -103,29 +130,66 @@ class Match:
         ]
         self.pending_directions = [None] * len(self.snakes)
 
-        # Death outcomes resolve first: a Head leaving the grid has touched a
-        # Wall, the run ends immediately, and nothing moves, grows or respawns.
         new_heads: list[Cell] = []
         for snake in turned_snakes:
             head_column, head_row = snake.head
             delta_column, delta_row = snake.direction.delta
-            new_head = (head_column + delta_column, head_row + delta_row)
-            if not self.arena.contains(new_head):
-                self.status = MatchStatus.GAME_OVER
-                return
-            new_heads.append(new_head)
+            new_heads.append((head_column + delta_column, head_row + delta_row))
 
-        # Eating: a Head on the Fruit's cell grows that Snake by 1. A Head
-        # passing through its own Body is never lethal (spec: Collisions),
-        # so no Body check happens here.
+        # Candidate post-move Snakes (growth included when a Head is on the
+        # Fruit's cell). Collisions resolve against these — where each Body
+        # actually ends up at tick end.
         ate = [new_head == self.fruit.cell for new_head in new_heads]
-        self.snakes = [
+        candidates = [
             snake.moved_to(new_head, grow)
             for snake, new_head, grow in zip(turned_snakes, new_heads, ate)
         ]
 
-        # The Fruit respawns immediately after being eaten, on a uniformly
-        # random empty cell — the Arena is never empty (spec: Fruit).
+        # Death outcomes resolve first (spec); each cause marks the Snakes
+        # that die this tick.
+        died = [False, False]
+
+        # 1. Walls: a Head leaving the grid has touched a Wall.
+        for index, new_head in enumerate(new_heads):
+            if not self.arena.contains(new_head):
+                died[index] = True
+
+        # 2. Head-on: both Heads entering the same cell.
+        if new_heads[0] == new_heads[1]:
+            died[0] = died[1] = True
+
+        # 3. Swap: Heads exchanging cells counts as head-on.
+        elif (
+            new_heads[0] == turned_snakes[1].head
+            and new_heads[1] == turned_snakes[0].head
+        ):
+            died[0] = died[1] = True
+
+        # 4. Body: a Head entering the opposing Snake's post-move Body
+        # (neck included; Head-to-Head cases are covered by 2 and 3).
+        # Own-Body passage is never lethal, so only cross-Snakes are checked.
+        for index, other in enumerate((1, 0)):
+            if not died[index] and new_heads[index] in candidates[other].segments[1:]:
+                died[index] = True
+
+        if any(died):
+            # Death before growth/respawn: the world freezes at its
+            # pre-tick positions. Both dead -> TIE; one dead -> the other
+            # Player wins.
+            if died[0] and died[1]:
+                self.status = MatchStatus.TIE
+            else:
+                self.status = (
+                    MatchStatus.PLAYER_2_WINS if died[0] else MatchStatus.PLAYER_1_WINS
+                )
+            return
+
+        # No deaths: apply the move, growth, and the Fruit's immediate
+        # respawn on a uniformly random empty cell — the Arena is never
+        # empty (spec: Fruit).
+        self.snakes = candidates
         if any(ate):
-            occupied = frozenset(cell for snake in self.snakes for cell in snake.segments)
+            occupied = frozenset(
+                cell for snake in self.snakes for cell in snake.segments
+            )
             self.fruit = Fruit.spawn(self.rng, self.arena, occupied)

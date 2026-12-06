@@ -14,8 +14,10 @@ uv run snake-2p
 
 All dependencies are isolated in the project-local `.venv` (managed by uv);
 nothing is installed globally. The window is fixed and non-resizable at
-1100×700. W/A/S/D steer the Snake; when the run ends (the Head touches a
-Wall), any keypress starts a fresh one. Esc quits.
+1100×700. W/A/S/D steer Player 1's Snake (lime green), the arrow keys steer
+Player 2's (cyan). When the Match ends — a winner or a TIE — the result is
+shown with both final lengths, and any keypress starts a fresh duel. Esc
+quits.
 
 Equivalent invocation: `uv run python -m snake2p`.
 
@@ -29,9 +31,10 @@ $env:SDL_AUDIODRIVER = 'dummy'
 uv run snake-2p --smoke
 ```
 
-`--smoke` runs a scripted headless check of the core loop — steering, wall
-death, restart — rendering every frame, then exits with code 0. No crash and
-no failed assertion means the check passed.
+`--smoke` runs a scripted headless check of the duel — two-Snake steering,
+wall death, restart, body-touch win, head-on tie, head-swap tie — rendering
+every frame, then exits with code 0. No crash and no failed assertion means
+the check passed.
 
 ## Layout
 
