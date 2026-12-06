@@ -570,12 +570,12 @@ class App:
         entry -> Match, pause freeze, quit to menu, result -> menu, second
         playthrough), the grass checks (generation, body/head-on/swap
         passage, wall-vs-grass), the Power-up checks (spawn, lifetime,
-        eating, aura passage/tie/wall/expiry, star rendering), the audio
-        checks (synthesis, headless mixer, trigger wiring, no-asset sweep),
-        and the visual-FX checks (Fruit kinds, eat particles, the
-        disintegration beat, named HUD, long-snake rendering). Each phase
-        prints a checkpoint; a failed assertion crashes the run (non-zero
-        exit).
+        eating, aura passage/tie/wall/expiry, star rendering, pause-frozen
+        timers), the audio checks (synthesis, headless mixer, trigger
+        wiring, no-asset sweep), and the visual-FX checks (Fruit kinds, eat
+        particles, the disintegration beat, named HUD, long-snake rendering).
+        Each phase prints a checkpoint; a failed assertion crashes the run
+        (non-zero exit).
         """
         # Deterministic source for every Match started through the flow.
         self._rng = random.Random(SMOKE_SEED)
@@ -1290,6 +1290,39 @@ class App:
             "Ada length: 25    Bob length: 3"
         )
         print("snake2p smoke: named HUD + long-snake render OK")
+
+        # Phase 34 — pause freezes the Power-up timers: the tick-domain
+        # countdowns hold while paused and resume when play resumes
+        # (spec: Power-up; the ticket-06 criterion, made explicit).
+        self._screen = Screen.MATCH
+        self._match = self._scenario(
+            [
+                Snake.at_start(10, 10, Direction.RIGHT),
+                Snake.at_start(80, 40, Direction.LEFT),
+            ],
+            (45, 26),
+            powerup=(60, 15),
+            powerup_ticks=50,
+            aura_ticks=(50, 0),
+        )
+        self._handle_key(pygame.K_ESCAPE)  # pause
+        assert self._screen is Screen.PAUSED
+        frozen = (
+            self._match.powerup,
+            self._match.powerup_ticks,
+            self._match.aura_ticks,
+        )
+        self._smoke_frames(renderer, clock, 60)
+        assert (
+            self._match.powerup,
+            self._match.powerup_ticks,
+            self._match.aura_ticks,
+        ) == frozen
+        self._handle_key(pygame.K_ESCAPE)  # resume
+        assert self._screen is Screen.MATCH
+        self._smoke_frames(renderer, clock, 16)
+        assert self._match.powerup_ticks < 50  # the countdown resumed
+        print("snake2p smoke: pause-freeze power-up timers OK")
 
     def _smoke_frames(
         self, renderer: Renderer, clock: pygame.time.Clock, count: int
