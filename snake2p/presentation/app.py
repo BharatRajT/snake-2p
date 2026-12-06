@@ -28,7 +28,11 @@ from snake2p.logic.arena import Arena
 from snake2p.logic.fruit import Fruit
 from snake2p.logic.match import Match, MatchStatus
 from snake2p.logic.snake import START_LENGTH, Direction, Snake
-from snake2p.presentation.renderer import Renderer
+from snake2p.presentation.renderer import (
+    Renderer,
+    _named_lengths_text,
+    _result_title,
+)
 
 # Bounded number of Match ticks for the headless smoke run (--smoke).
 SMOKE_TICKS = 16
@@ -536,6 +540,16 @@ class App:
         assert self._screen is Screen.RESULT
         assert self._match is not None
         assert self._match.status is MatchStatus.PLAYER_2_WINS
+
+        # The result overlay names the winner (or TIE!) with the final
+        # lengths — pinned here so a regression cannot slip through.
+        assert _result_title(MatchStatus.PLAYER_1_WINS, ("Ada", "Bob")) == "Ada WINS!"
+        assert _result_title(MatchStatus.PLAYER_2_WINS, ("Ada", "Bob")) == "Bob WINS!"
+        assert _result_title(MatchStatus.TIE, ("Ada", "Bob")) == "TIE!"
+        assert _named_lengths_text(self._match, ("Ada", "Bob")) == (
+            f"Ada length: {self._match.snakes[0].length}"
+            f"    Bob length: {self._match.snakes[1].length}"
+        )
 
         # The grace period swallows the first keypress ...
         self._handle_key(pygame.K_RETURN)
