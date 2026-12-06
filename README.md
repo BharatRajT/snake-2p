@@ -14,7 +14,8 @@ uv run snake-2p
 
 All dependencies are isolated in the project-local `.venv` (managed by uv);
 nothing is installed globally. The window is fixed and non-resizable at
-1100×700. Esc quits.
+1100×700. W/A/S/D steer the Snake; when the run ends (the Head touches a
+Wall), any keypress starts a fresh one. Esc quits.
 
 Equivalent invocation: `uv run python -m snake2p`.
 
@@ -28,8 +29,9 @@ $env:SDL_AUDIODRIVER = 'dummy'
 uv run snake-2p --smoke
 ```
 
-`--smoke` runs a bounded number of Match ticks, then exits with code 0 — no
-crash means the check passed.
+`--smoke` runs a scripted headless check of the core loop — steering, wall
+death, restart — rendering every frame, then exits with code 0. No crash and
+no failed assertion means the check passed.
 
 ## Layout
 
