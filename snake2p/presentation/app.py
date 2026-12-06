@@ -23,6 +23,7 @@ import pygame
 from snake2p.audio import synth
 from snake2p.config import (
     ARENA_ROWS,
+    CELL_SIZE,
     FRAMES_PER_SECOND,
     POWERUP_EFFECT_TICKS,
     POWERUP_LIFETIME_TICKS,
@@ -31,10 +32,13 @@ from snake2p.config import (
     WINDOW_WIDTH,
 )
 from snake2p.logic.arena import Arena, Cell
-from snake2p.logic.fruit import Fruit
+from snake2p.logic.fruit import FRUIT_TYPES, Fruit
 from snake2p.logic.match import Match, MatchStatus
 from snake2p.logic.snake import START_LENGTH, Direction, Snake
+from snake2p.presentation.particles import ParticleSystem
 from snake2p.presentation.renderer import (
+    FRUIT_COLORS,
+    SNAKE_COLORS,
     Renderer,
     _named_lengths_text,
     _result_title,
@@ -64,6 +68,13 @@ MAX_NAME_LENGTH = 12
 # this grace, a held steering key (SDL auto-repeat) would leave the result
 # screen the instant the Match ends, before the player can see the outcome.
 RESULT_GRACE_FRAMES = 30
+
+# Frames of the disintegration beat between Match end and the result screen
+# (spec: ~1 second at 60fps; ticket 08), the stagger between per-segment
+# bursts, and the burst size per segment.
+DISINTEGRATION_FRAMES = FRAMES_PER_SECOND
+DISSOLVE_STAGGER_FRAMES = 2
+DISSOLVE_BURST_COUNT = 8
 
 # Seconds between Match ticks at the tick rate.
 TICK_INTERVAL = 1.0 / TICKS_PER_SECOND
@@ -116,6 +127,10 @@ class Screen(Enum):
 
     PAUSED = auto()
     """A frozen Match behind the pause overlay (Resume / Quit to menu)."""
+
+    DISINTEGRATING = auto()
+    """The losing Snake(s) dissolve into particles for ~1 second before the
+    result screen (ticket 08). Input is ignored during the beat."""
 
     RESULT = auto()
     """A finished Match; any key returns to the Menu."""
@@ -204,6 +219,12 @@ class App:
         self._sfx = sfx if sfx is not None else SfxPlayer()
         # Diff baseline for match-event audio detection (ticket 07).
         self._audio_state: tuple | None = None
+        # Particles + the staggered disintegration queue (ticket 08).
+        self._particles = ParticleSystem()
+        self._disintegration_age = 0
+        self._dissolve_queue: list[
+            tuple[int, tuple[int, int], tuple[int, int, int]]
+        ] = []
         self._screen = Screen.MENU
         self._menu_selection = 0
         self._player_names = list(DEFAULT_PLAYER_NAMES)
@@ -275,14 +296,24 @@ class App:
             self._tick_accumulator -= TICK_INTERVAL
 
     def _update(self) -> None:
-        """Per-frame screen transitions, audio diffing, and result grace."""
+        """Per-frame screen transitions, audio diffing, particles, and grace."""
         self._play_match_audio()
+        if self._screen in (Screen.MATCH, Screen.DISINTEGRATING):
+            self._particles.update(1.0 / FRAMES_PER_SECOND)
         if self._screen is Screen.MATCH:
             if (
                 self._match is not None
                 and self._match.status is not MatchStatus.RUNNING
             ):
-                # The duel is over: freeze into the result screen.
+                # The duel is over: the losing Snake(s) disintegrate for a
+                # beat before the result screen (ticket 08).
+                self._disintegration_age = 0
+                self._begin_disintegration()
+                self._screen = Screen.DISINTEGRATING
+        elif self._screen is Screen.DISINTEGRATING:
+            self._disintegration_age += 1
+            self._release_due_bursts()
+            if self._disintegration_age >= DISINTEGRATION_FRAMES:
                 self._screen = Screen.RESULT
                 self._match_over_age = 0
         elif self._screen is Screen.RESULT:
@@ -296,7 +327,12 @@ class App:
             renderer.draw_name_entry(self._player_names, self._name_field)
         else:
             assert self._match is not None
-            renderer.draw(self._match, self._player_names)
+            renderer.draw(
+                self._match,
+                self._player_names,
+                particles=self._particles,
+                hide_result=self._screen is Screen.DISINTEGRATING,
+            )
             if self._screen is Screen.PAUSED:
                 renderer.draw_pause(self._pause_selection)
 
@@ -308,19 +344,21 @@ class App:
             return None
         return (
             self._match.fruit.cell,
+            self._match.fruit.kind,
             self._match.powerup,
             self._match.status,
             self._match.aura_ticks,
         )
 
     def _play_match_audio(self) -> None:
-        """Fire SFX for Match events detected by state diffing.
+        """React to Match events detected by state diffing (tickets 07/08).
 
         A dedicated per-frame method (called from _update) so event
         detection survives screen-flow restructuring: the Fruit's cell
-        changed → eat; the Power-up cleared while an Aura armed → sparkle
-        (a silent vanish fires nothing); RUNNING → terminal → death plus
-        the win jingle or the tie tone.
+        changed → eat sound + a particle burst in the Fruit's color at the
+        eaten cell; the Power-up cleared while an Aura armed → sparkle (a
+        silent vanish fires nothing); RUNNING → terminal → death plus the
+        win jingle or the tie tone.
         """
         after = self._audio_snapshot()
         before = self._audio_state
@@ -329,15 +367,71 @@ class App:
             return
         if before[0] != after[0]:
             self._sfx.play("eat")
+            self._particles.burst(
+                self._cell_center(before[0]),
+                FRUIT_COLORS.get(before[1], FRUIT_COLORS["apple"]),
+                count=12,
+            )
         if (
-            before[1] is not None
-            and after[1] is None
-            and any(a > b for a, b in zip(after[3], before[3]))
+            before[2] is not None
+            and after[2] is None
+            and any(a > b for a, b in zip(after[4], before[4]))
         ):
             self._sfx.play("sparkle")
-        if before[2] is MatchStatus.RUNNING and after[2] is not MatchStatus.RUNNING:
+        if before[3] is MatchStatus.RUNNING and after[3] is not MatchStatus.RUNNING:
             self._sfx.play("death")
-            self._sfx.play("tie" if after[2] is MatchStatus.TIE else "win")
+            self._sfx.play("tie" if after[3] is MatchStatus.TIE else "win")
+
+    def _cell_center(self, cell: Cell) -> tuple[int, int]:
+        """The window-pixel center of an Arena cell (particles are drawn in
+        window coordinates)."""
+        match = self._match
+        assert match is not None
+        arena_width = match.arena.columns * CELL_SIZE
+        origin_x = (WINDOW_WIDTH - arena_width) // 2
+        column, row = cell
+        return (
+            origin_x + column * CELL_SIZE + CELL_SIZE // 2,
+            row * CELL_SIZE + CELL_SIZE // 2,
+        )
+
+    def _begin_disintegration(self) -> None:
+        """Queue the losing Snake(s) for a staggered particle dissolve.
+
+        The loser is the dead Snake; on a TIE both Snakes dissolve (spec:
+        Presentation). Bursts are staggered along the body for a sweeping
+        dissolve; the surviving Snake stays visible for the beat.
+        """
+        match = self._match
+        assert match is not None
+        if match.status is MatchStatus.TIE:
+            dissolving = (0, 1)
+        elif match.status is MatchStatus.PLAYER_1_WINS:
+            dissolving = (1,)
+        else:
+            dissolving = (0,)
+        self._dissolve_queue = []
+        for index in dissolving:
+            color = SNAKE_COLORS[index]["head"]
+            for position, segment in enumerate(match.snakes[index].segments):
+                delay = min(
+                    position * DISSOLVE_STAGGER_FRAMES, DISINTEGRATION_FRAMES - 10
+                )
+                self._dissolve_queue.append(
+                    (delay, self._cell_center(segment), color)
+                )
+
+    def _release_due_bursts(self) -> None:
+        """Emit the disintegration bursts whose stagger delay has arrived."""
+        still_queued = []
+        for delay, center, color in self._dissolve_queue:
+            if delay <= self._disintegration_age:
+                self._particles.burst(
+                    center, color, count=DISSOLVE_BURST_COUNT, speed=110.0, life=0.9
+                )
+            else:
+                still_queued.append((delay, center, color))
+        self._dissolve_queue = still_queued
 
     # -- Key handling ----------------------------------------------------------------
 
@@ -357,6 +451,8 @@ class App:
             return self._handle_match_key(key)
         if self._screen is Screen.PAUSED:
             return self._handle_pause_key(key)
+        if self._screen is Screen.DISINTEGRATING:
+            return False  # The beat plays out; input is ignored.
         return self._handle_result_key(key)
 
     def _handle_menu_key(self, key: int) -> bool:
@@ -443,6 +539,9 @@ class App:
         self._match_over_age = 0
         self._tick_accumulator = 0.0
         self._audio_state = self._audio_snapshot()  # baseline: no phantom events
+        self._particles.clear()
+        self._dissolve_queue = []
+        self._disintegration_age = 0
         self._screen = Screen.MATCH
 
     def _resume_match(self) -> None:
@@ -456,24 +555,27 @@ class App:
         self._match_over_age = 0
         self._tick_accumulator = 0.0
         self._audio_state = None
+        self._particles.clear()
+        self._dissolve_queue = []
         self._menu_selection = 0
         self._screen = Screen.MENU
 
     # -- Headless smoke run ------------------------------------------------------------------
 
     def _run_smoke(self, renderer: Renderer, clock: pygame.time.Clock) -> None:
-        """Scripted headless check of the duel, the screen flow, the grass
-        patches, and the Power-up (AGENTS.md seam).
+        """Scripted headless check of the whole game (AGENTS.md seam).
 
-        Phases: two-Snake steering, wall death -> opponent wins, a fresh
-        Match, body-touch -> win, head-on -> TIE, head-swap -> TIE, then the
-        screen flow — Menu -> name entry -> Match, the pause freeze, quit to
-        menu, result -> menu, and a second playthrough — then the grass
-        checks: generation, body passage, head-on passage, swap passage, and
-        wall-vs-grass — and finally the Power-up checks: spawn, lifetime,
-        eating, aura body passage, aura head-on tie, aura wall death, aura
-        expiry, and star/aura rendering. Each phase prints a checkpoint; a
-        failed assertion crashes the run (non-zero exit).
+        Phases: the duel (steering, wall death, fresh Match, body-touch
+        win, head-on tie, head-swap tie), the screen flow (Menu -> name
+        entry -> Match, pause freeze, quit to menu, result -> menu, second
+        playthrough), the grass checks (generation, body/head-on/swap
+        passage, wall-vs-grass), the Power-up checks (spawn, lifetime,
+        eating, aura passage/tie/wall/expiry, star rendering), the audio
+        checks (synthesis, headless mixer, trigger wiring, no-asset sweep),
+        and the visual-FX checks (Fruit kinds, eat particles, the
+        disintegration beat, named HUD, long-snake rendering). Each phase
+        prints a checkpoint; a failed assertion crashes the run (non-zero
+        exit).
         """
         # Deterministic source for every Match started through the flow.
         self._rng = random.Random(SMOKE_SEED)
@@ -661,7 +763,11 @@ class App:
         self._handle_key(pygame.K_RETURN)  # second field: start the Match
         assert self._screen is Screen.MATCH
         self._handle_key(pygame.K_w)  # Player 1 climbs into the top Wall
-        frame_budget = (ARENA_ROWS // 2 + 8) * FRAMES_PER_SECOND // TICKS_PER_SECOND
+        frame_budget = (
+            (ARENA_ROWS // 2 + 8) * FRAMES_PER_SECOND // TICKS_PER_SECOND
+            + DISINTEGRATION_FRAMES
+            + 5  # the disintegration beat precedes the result screen
+        )
         for _ in range(frame_budget):
             if self._screen is Screen.RESULT:
                 break
@@ -1070,6 +1176,120 @@ class App:
         ]
         assert not offenders, f"audio asset files found: {offenders}"
         print("snake2p smoke: no-asset check OK (repo holds zero audio files)")
+
+        # Phase 29 — Fruit kinds: spawns draw from the six kinds (structural
+        # check across seeds), and every kind renders.
+        kinds = {
+            Match.new(rng=random.Random(1000 + seed)).fruit.kind
+            for seed in range(40)
+        }
+        assert kinds <= set(FRUIT_TYPES), f"unknown kind: {kinds - set(FRUIT_TYPES)}"
+        assert len(kinds) >= 2, "only one Fruit kind across 40 seeds"
+        for kind in FRUIT_TYPES:
+            kind_match = self._scenario(
+                [
+                    Snake.at_start(10, 10, Direction.RIGHT),
+                    Snake.at_start(80, 40, Direction.LEFT),
+                ],
+                (45, 26),
+            )
+            kind_match.fruit = Fruit(cell=(45, 26), kind=kind)
+            renderer.draw(kind_match, self._player_names)
+            pygame.display.flip()
+        print(
+            f"snake2p smoke: fruit kinds OK "
+            f"({len(kinds)} seen across seeds, {len(FRUIT_TYPES)} drawn)"
+        )
+
+        # Phase 30 — eat particles: the diff detector bursts the Fruit's
+        # color at the eaten cell.
+        self._particles.clear()
+        self._match = self._scenario(
+            [
+                Snake.at_start(10, 10, Direction.RIGHT),
+                Snake.at_start(80, 40, Direction.LEFT),
+            ],
+            (11, 10),
+        )
+        self._audio_state = self._audio_snapshot()
+        self._match.tick()
+        self._play_match_audio()
+        assert self._particles.count > 0
+        print("snake2p smoke: eat particles OK (burst spawned)")
+
+        # Phase 31 — disintegration beat: terminal status enters the
+        # DISINTEGRATING screen (the loser dissolves; input is ignored),
+        # bursts fire on a stagger, and RESULT appears after ~1 second.
+        self._particles.clear()
+        self._screen = Screen.MATCH
+        self._match = self._scenario(
+            [
+                Snake.at_start(0, 10, Direction.LEFT),
+                Snake.at_start(50, 40, Direction.RIGHT),
+            ],
+            (45, 26),
+        )
+        self._audio_state = self._audio_snapshot()
+        self._match.tick()
+        assert self._match.status is MatchStatus.PLAYER_2_WINS
+        self._update()  # MATCH -> DISINTEGRATING (queues the dissolve)
+        assert self._screen is Screen.DISINTEGRATING
+        # Player 1 hit the Wall: exactly its segments are queued.
+        assert len(self._dissolve_queue) == self._match.snakes[0].length
+        for _ in range(10):
+            self._update()
+        assert self._particles.count > 0  # the sweep has fired
+        for _ in range(DISINTEGRATION_FRAMES - 11):
+            self._update()
+            assert self._screen is Screen.DISINTEGRATING
+        self._update()
+        assert self._screen is Screen.RESULT
+        renderer.draw(
+            self._match, self._player_names, particles=self._particles
+        )
+        pygame.display.flip()
+        print("snake2p smoke: disintegration beat OK (loser dissolved, ~1s to result)")
+
+        # Phase 32 — a TIE dissolves BOTH Snakes.
+        self._particles.clear()
+        self._screen = Screen.MATCH
+        self._match = self._scenario(
+            [
+                Snake.at_start(10, 10, Direction.RIGHT),
+                Snake.at_start(12, 10, Direction.LEFT),
+            ],
+            (50, 40),
+        )
+        self._audio_state = self._audio_snapshot()
+        self._match.tick()
+        assert self._match.status is MatchStatus.TIE
+        self._update()  # MATCH -> DISINTEGRATING (queues BOTH Snakes)
+        assert self._screen is Screen.DISINTEGRATING
+        total_length = sum(snake.length for snake in self._match.snakes)
+        assert len(self._dissolve_queue) == total_length
+        for _ in range(DISINTEGRATION_FRAMES + 2):
+            self._update()
+        assert self._screen is Screen.RESULT
+        print("snake2p smoke: tie disintegration OK (both Snakes queued)")
+
+        # Phase 33 — named HUD + long-snake rendering: the live HUD shows
+        # Player Names with lengths, and a 25-segment Snake draws through
+        # the rounded/gradient path without crashing.
+        long_snake = Snake(
+            segments=tuple((25 - offset, 10) for offset in range(25)),
+            direction=Direction.RIGHT,
+        )
+        self._screen = Screen.MATCH
+        self._match = self._scenario(
+            [long_snake, Snake.at_start(80, 40, Direction.LEFT)],
+            (45, 26),
+        )
+        self._render(renderer)
+        pygame.display.flip()
+        assert _named_lengths_text(self._match, ("Ada", "Bob")) == (
+            "Ada length: 25    Bob length: 3"
+        )
+        print("snake2p smoke: named HUD + long-snake render OK")
 
     def _smoke_frames(
         self, renderer: Renderer, clock: pygame.time.Clock, count: int

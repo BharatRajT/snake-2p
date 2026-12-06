@@ -2,11 +2,13 @@
 
 Every screen of the flow (spec: Screens & flow) is rendered here, flat and
 code-drawn on a dark background: the Menu, the name-entry screen, the Match
-(with its result overlay), and the pause overlay. Player Names live in the
-presentation layer (App) and are passed in for the result overlay; the HUD
-keeps its P1/P2 labels until ticket 08 adds names there. The Power-up star
-and the Aura glow (ticket 06) are drawn here too. Shapes, colors, particles
-and the disintegration are refined by ticket 08.
+(with its result overlay), and the pause overlay. Ticket 08 polish: rounded
+Snake segments with a subtle gradient toward the Head, six distinct flat
+Fruit shapes (banana, apple, grapes, pineapple, cherry, watermelon slice),
+particle bursts (eat + disintegration) drawn between the Snakes and the HUD,
+a glowing Power-up star, and a HUD labelled with Player Names and live
+lengths. Player Names live in the presentation layer (App) and are passed
+in; the logic layer stays name-agnostic.
 """
 
 import math
@@ -18,6 +20,7 @@ from snake2p.config import CELL_SIZE, WINDOW_HEIGHT, WINDOW_WIDTH
 from snake2p.logic.arena import Cell
 from snake2p.logic.match import Match, MatchStatus
 from snake2p.logic.snake import Snake
+from snake2p.presentation.particles import ParticleSystem
 
 WINDOW_BACKGROUND = (11, 13, 18)
 ARENA_BACKGROUND = (22, 26, 34)
@@ -28,19 +31,35 @@ SNAKE_COLORS: dict[int, dict[str, tuple[int, int, int]]] = {
     0: {"body": (102, 221, 82), "head": (158, 246, 128)},  # lime green
     1: {"body": (64, 196, 224), "head": (140, 230, 245)},  # cyan
 }
-FRUIT_COLOR = (235, 82, 82)
+# The six Fruit kinds (spec: Fruit), each a distinct flat color; the shape
+# drawers below give each kind its silhouette.
+FRUIT_COLORS: dict[str, tuple[int, int, int]] = {
+    "banana": (242, 202, 60),
+    "apple": (235, 82, 82),
+    "grapes": (158, 96, 214),
+    "pineapple": (240, 170, 60),
+    "cherry": (224, 62, 92),
+    "watermelon": (232, 72, 92),
+}
+WATERMELON_RIND = (64, 150, 66)
+STEM_COLOR = (120, 84, 50)
+LEAF_COLOR = (96, 190, 84)
 # Grass Patches: translucent green over the Arena floor (spec: Presentation).
 GRASS_COLOR = (86, 168, 74, 70)
 # Power-up: a pulsing white-gold star, distinct from every Fruit color and
 # both Snake colors (spec: Presentation); the Aura is a pulsing halo in the
 # owning Snake's own color.
 POWERUP_STAR_COLOR = (255, 214, 102)
+POWERUP_GLOW_COLOR = (128, 104, 42)
 AURA_GLOW_ALPHA = 96
 HUD_TEXT_COLOR = (188, 196, 210)
 OVERLAY_DIM_COLOR = (8, 10, 14, 150)
 OVERLAY_TEXT_COLOR = (236, 240, 248)
 # Unselected Menu/pause options recede; the selected one stays bright.
 DIM_TEXT_COLOR = (112, 120, 136)
+
+#: How many segments past the Head the subtle gradient reaches.
+GRADIENT_SEGMENTS = 6
 
 #: The Menu's two options (spec: Screens & flow).
 MENU_OPTIONS: tuple[str, str] = ("Start", "Quit")
@@ -55,15 +74,13 @@ PULSE_PERIOD_MS = 900
 class Renderer:
     """Flat, code-drawn rendering of the Match (spec: Presentation).
 
-    Draws the two dueling Snakes (Player 1 lime green, Player 2 cyan) as flat
-    squares with brighter Heads, Grass Patches as translucent green overlays
-    on the Arena floor (under the Fruit and Snakes), the Fruit as a flat
-    circle, the Power-up as a pulsing white-gold star, Auras as pulsing
-    own-color halos under their Snakes, the HUD strip showing both lengths,
-    a result overlay for a finished Match (the winning Player Name — or TIE!
-    — with final lengths), and the Menu, name-entry and pause screens.
-    Shapes, colors, particles and the disintegration are refined by ticket
-    08.
+    Draws the two dueling Snakes (Player 1 lime green, Player 2 cyan) as
+    rounded segments with a subtle gradient toward the Head, Grass Patches
+    as translucent green overlays on the Arena floor, the Fruit as one of
+    six distinct flat shapes, the Power-up as a pulsing white-gold star,
+    Auras as pulsing own-color halos, live particle bursts, the HUD strip
+    labelled with Player Names and lengths, a result overlay for a finished
+    Match, and the Menu, name-entry and pause screens.
     """
 
     def __init__(self, surface: pygame.Surface) -> None:
@@ -77,7 +94,13 @@ class Renderer:
 
     # -- Match ---------------------------------------------------------------
 
-    def draw(self, match: Match, player_names: Sequence[str]) -> None:
+    def draw(
+        self,
+        match: Match,
+        player_names: Sequence[str],
+        particles: ParticleSystem | None = None,
+        hide_result: bool = False,
+    ) -> None:
         surface = self._surface
         surface.fill(WINDOW_BACKGROUND)
 
@@ -107,8 +130,10 @@ class Renderer:
         self._draw_powerup(match, origin_x, origin_y)
         for index, snake in enumerate(match.snakes):
             self._draw_snake(snake, index, origin_x, origin_y)
-        self._draw_hud(match, origin_x, arena_height)
-        if match.status is not MatchStatus.RUNNING:
+        if particles is not None:
+            particles.draw(surface)
+        self._draw_hud(match, origin_x, arena_height, player_names)
+        if not hide_result and match.status is not MatchStatus.RUNNING:
             self._draw_result(match, arena, player_names)
 
     def _draw_grass(
@@ -157,7 +182,6 @@ class Renderer:
 
         Drawn on a cached SRCALPHA layer under the Snakes (and the Fruit);
         the wall-clock pulse keeps the glow breathing at any tick rate.
-        Ticket 08 polishes the effect.
         """
         if not any(match.aura_ticks):
             return
@@ -189,33 +213,34 @@ class Renderer:
         self._surface.blit(self._aura_layer, (origin_x, origin_y))
 
     def _draw_snake(self, snake: Snake, index: int, origin_x: int, origin_y: int) -> None:
+        """Rounded segments with a subtle gradient easing toward the Head."""
         colors = SNAKE_COLORS[index]
-        for segment in snake.segments[1:]:
+        body_color, head_color = colors["body"], colors["head"]
+        for position, segment in enumerate(snake.segments):
+            if position == 0:
+                color = head_color
+            else:
+                fade = max(0.0, 1.0 - (position - 1) / GRADIENT_SEGMENTS)
+                color = _lerp_color(body_color, head_color, 0.45 * fade)
             pygame.draw.rect(
                 self._surface,
-                colors["body"],
+                color,
                 self._cell_rect(segment, origin_x, origin_y),
+                border_radius=4,
             )
-        pygame.draw.rect(
-            self._surface,
-            colors["head"],
-            self._cell_rect(snake.head, origin_x, origin_y),
-        )
 
     def _draw_fruit(self, match: Match, origin_x: int, origin_y: int) -> None:
+        """The Fruit in one of its six distinct flat shapes (spec: Fruit)."""
         column, row = match.fruit.cell
         center = (
             origin_x + column * CELL_SIZE + CELL_SIZE // 2,
             origin_y + row * CELL_SIZE + CELL_SIZE // 2,
         )
-        pygame.draw.circle(self._surface, FRUIT_COLOR, center, CELL_SIZE // 2 - 1)
+        drawer = _FRUIT_SHAPE_DRAWERS.get(match.fruit.kind, _draw_apple)
+        drawer(self._surface, center)
 
     def _draw_powerup(self, match: Match, origin_x: int, origin_y: int) -> None:
-        """The Power-up: a pulsing white-gold five-point star (ticket 06).
-
-        Distinct from every Fruit color and both Snake colors; ticket 08
-        polishes the shape and glow.
-        """
+        """The Power-up: a pulsing white-gold five-point star with a soft halo."""
         if match.powerup is None:
             return
         column, row = match.powerup
@@ -228,12 +253,25 @@ class Renderer:
         outer = (CELL_SIZE / 2 + 2) * scale
         pygame.draw.polygon(
             self._surface,
+            POWERUP_GLOW_COLOR,
+            _star_points(center, outer * 1.4, outer * 0.45 * 1.4),
+        )
+        pygame.draw.polygon(
+            self._surface,
             POWERUP_STAR_COLOR,
             _star_points(center, outer, outer * 0.45),
         )
 
-    def _draw_hud(self, match: Match, origin_x: int, arena_height: int) -> None:
-        text = self._hud_font.render(self._lengths_text(match), True, HUD_TEXT_COLOR)
+    def _draw_hud(
+        self,
+        match: Match,
+        origin_x: int,
+        arena_height: int,
+        player_names: Sequence[str],
+    ) -> None:
+        text = self._hud_font.render(
+            _named_lengths_text(match, player_names), True, HUD_TEXT_COLOR
+        )
         hud_height = WINDOW_HEIGHT - arena_height
         self._surface.blit(
             text, (origin_x + 8, arena_height + (hud_height - text.get_height()) // 2)
@@ -265,13 +303,6 @@ class Renderer:
         self._surface.blit(
             hint,
             (arena.centerx - hint.get_width() // 2, arena.centery + 36),
-        )
-
-    @staticmethod
-    def _lengths_text(match: Match) -> str:
-        return "    ".join(
-            f"P{index + 1} length: {snake.length}"
-            for index, snake in enumerate(match.snakes)
         )
 
     @staticmethod
@@ -376,6 +407,76 @@ class Renderer:
                 self._surface.blit(caret, (x - caret.get_width() - 14, y))
 
 
+# -- Fruit shapes ------------------------------------------------------------------
+# One distinct flat silhouette per kind (spec: Fruit — "for visual fun").
+# Each drawer takes the surface and the cell center, in window pixels.
+
+
+def _draw_banana(surface: pygame.Surface, center: tuple[int, int]) -> None:
+    rect = pygame.Rect(0, 0, 10, 10)
+    rect.center = center
+    pygame.draw.arc(surface, FRUIT_COLORS["banana"], rect, 0.4, 3.9, 3)
+
+
+def _draw_apple(surface: pygame.Surface, center: tuple[int, int]) -> None:
+    pygame.draw.circle(surface, FRUIT_COLORS["apple"], center, 5)
+    pygame.draw.line(
+        surface, STEM_COLOR, (center[0], center[1] - 4), (center[0] + 1, center[1] - 7), 2
+    )
+    leaf = pygame.Rect(0, 0, 5, 3)
+    leaf.midbottom = (center[0] + 2, center[1] - 6)
+    pygame.draw.ellipse(surface, LEAF_COLOR, leaf)
+
+
+def _draw_grapes(surface: pygame.Surface, center: tuple[int, int]) -> None:
+    pygame.draw.line(
+        surface, STEM_COLOR, (center[0], center[1] - 3), (center[0] + 1, center[1] - 7), 2
+    )
+    color = FRUIT_COLORS["grapes"]
+    for dx, dy in ((0, -2), (-3, 1), (3, 1), (0, 4)):
+        pygame.draw.circle(surface, color, (center[0] + dx, center[1] + dy), 3)
+
+
+def _draw_pineapple(surface: pygame.Surface, center: tuple[int, int]) -> None:
+    body = pygame.Rect(0, 0, 8, 10)
+    body.midbottom = (center[0], center[1] + 6)
+    pygame.draw.ellipse(surface, FRUIT_COLORS["pineapple"], body)
+    crown = LEAF_COLOR
+    pygame.draw.line(surface, crown, (center[0], center[1] - 4), (center[0] - 3, center[1] - 8), 2)
+    pygame.draw.line(surface, crown, (center[0], center[1] - 4), (center[0] + 3, center[1] - 8), 2)
+    pygame.draw.line(surface, crown, (center[0], center[1] - 4), (center[0], center[1] - 9), 2)
+
+
+def _draw_cherry(surface: pygame.Surface, center: tuple[int, int]) -> None:
+    pygame.draw.line(surface, STEM_COLOR, (center[0] - 3, center[1] + 1), (center[0], center[1] - 5), 1)
+    pygame.draw.line(surface, STEM_COLOR, (center[0] + 3, center[1] + 1), (center[0], center[1] - 5), 1)
+    color = FRUIT_COLORS["cherry"]
+    pygame.draw.circle(surface, color, (center[0] - 3, center[1] + 2), 3)
+    pygame.draw.circle(surface, color, (center[0] + 3, center[1] + 2), 3)
+
+
+def _draw_watermelon(surface: pygame.Surface, center: tuple[int, int]) -> None:
+    pygame.draw.polygon(surface, WATERMELON_RIND, _semicircle_points(center, 6))
+    pygame.draw.polygon(
+        surface, FRUIT_COLORS["watermelon"], _semicircle_points(center, 4)
+    )
+    for dx in (-2, 0, 2):
+        pygame.draw.circle(surface, (40, 30, 30), (center[0] + dx, center[1] + 2), 1)
+
+
+_FRUIT_SHAPE_DRAWERS: dict[str, object] = {
+    "banana": _draw_banana,
+    "apple": _draw_apple,
+    "grapes": _draw_grapes,
+    "pineapple": _draw_pineapple,
+    "cherry": _draw_cherry,
+    "watermelon": _draw_watermelon,
+}
+
+
+# -- Shared helpers ------------------------------------------------------------------
+
+
 def _result_title(status: MatchStatus, player_names: Sequence[str]) -> str:
     """The result overlay's title: the winning Player Name, or TIE!."""
     if status is MatchStatus.PLAYER_1_WINS:
@@ -386,7 +487,7 @@ def _result_title(status: MatchStatus, player_names: Sequence[str]) -> str:
 
 
 def _named_lengths_text(match: Match, player_names: Sequence[str]) -> str:
-    """Final lengths on the result overlay, labelled by Player Name."""
+    """Lengths labelled by Player Name (HUD during play, result overlay)."""
     return "    ".join(
         f"{player_names[index]} length: {snake.length}"
         for index, snake in enumerate(match.snakes)
@@ -408,3 +509,26 @@ def _star_points(
             )
         )
     return points
+
+
+def _semicircle_points(center: tuple[int, int], radius: float, steps: int = 14) -> list[tuple[int, int]]:
+    """A flat-top half-disc outline (watermelon slice: rind under flesh)."""
+    points: list[tuple[int, int]] = []
+    for i in range(steps + 1):
+        angle = math.pi * i / steps
+        points.append(
+            (
+                int(center[0] + radius * math.cos(angle)),
+                int(center[1] + radius * math.sin(angle)),
+            )
+        )
+    return points
+
+
+def _lerp_color(
+    first: tuple[int, int, int], second: tuple[int, int, int], t: float
+) -> tuple[int, int, int]:
+    """Blend two RGB colors by ``t`` in [0, 1] (the Head-side gradient)."""
+    return tuple(
+        int(a + (b - a) * t) for a, b in zip(first, second)
+    )  # type: ignore[return-value]

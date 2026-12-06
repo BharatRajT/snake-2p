@@ -44,6 +44,17 @@ ever written to disk.
 
 Equivalent invocation: `uv run python -m snake2p`.
 
+## Polish & FX
+
+Modern flat/geometric code-drawn visuals on a dark background (60fps, no
+external assets): rounded Snake segments with a subtle gradient toward the
+Head, six Fruit kinds (banana, apple, bunch of grapes, pineapple, cherry,
+watermelon slice) each drawn as a distinct flat shape, particle bursts on
+eating, and a pulsing white-gold Power-up star with own-color Aura halos.
+When a Match ends, the complete losing Snake disintegrates into particles
+(both Snakes on a TIE) and the result appears after a ~1-second beat. The
+HUD shows both Player Names with live lengths.
+
 ## Audio
 
 Every sound is procedurally synthesized at run time — the repo contains
@@ -67,11 +78,13 @@ uv run snake-2p --smoke
 death, fresh Match, body-touch win, head-on tie, head-swap tie), the full
 screen flow (Menu → name entry → Match, the pause freeze, quit to menu,
 result → menu, and a second playthrough), the grass checks (patch generation,
-body/head-on/swap passage on grass, and wall-vs-grass), and the Power-up
-checks (spawn, lifetime, eating, aura body passage, aura head-on tie, aura
-wall death, aura expiry, and star/aura rendering) — rendering every frame,
-then exits with code 0. No crash and no failed
-assertion means the check passed.
+body/head-on/swap passage on grass, and wall-vs-grass), the Power-up checks
+(spawn, lifetime, eating, aura body passage, aura head-on tie, aura wall
+death, aura expiry, and star/aura rendering), the audio checks (synthesis,
+headless mixer, trigger wiring, and the no-asset sweep), and the visual-FX
+checks (Fruit kinds, eat particles, the disintegration beat, the named HUD,
+and long-snake rendering) — rendering every frame, then exits with code 0.
+No crash and no failed assertion means the check passed.
 
 ## Layout
 
